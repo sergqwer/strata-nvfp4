@@ -17815,9 +17815,59 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        // BPAUSE: the pause state is declared here, not in the main loop, so batch_step and pump see it too:
+        // a frozen window means NO loop starts a new window, not only the main one (before, the prompt read
+        // loops ran windows past the freeze).  The TTL stays the safety valve.
+        Clock::time_point vram_pause_until;
+        auto vram_paused = [&] { return vram_pause_until != Clock::time_point{} && Clock::now() < vram_pause_until; };
+        // the control lines between windows: shared by the main dispatch and the read loops' drains, so
+        // BPAUSE is read WHILE streams run too - before, a streaming request hid it in the queue until its
+        // admission.  true: the line was a control command.  A read loop may ONLY set/clear the freeze (one
+        // timestamp, no device work): VRAM and VENC stay in the queue for the main dispatch between requests -
+        // executing a remap mid-read is std::out_of_range on a half-read line, never run one in a drain.
+        auto bpause_cmd = [&](const std::string& line) -> bool {
+            if (line.rfind("BPAUSE ", 0) != 0) return false;
+            const long b_ms = std::atol(line.c_str() + 7);
+            vram_pause_until = b_ms > 0 ? Clock::now() + std::chrono::milliseconds(b_ms) : Clock::time_point{};
+            std::printf("BPAUSE %ld ms\n", b_ms > 0 ? b_ms : 0L);
+            std::fflush(stdout);
+            return true;
+        };
+        auto ctrl_cmd = [&](const std::string& line) -> bool {
+            if (line.rfind("BPAUSE ", 0) == 0) {   // the freeze itself: BPAUSE 0 resumes now
+                const long b_ms = std::atol(line.c_str() + 7);
+                vram_pause_until = b_ms > 0 ? Clock::now() + std::chrono::milliseconds(b_ms) : Clock::time_point{};
+                std::printf("BPAUSE %ld ms\n", b_ms > 0 ? b_ms : 0L);
+                std::fflush(stdout);
+                return true;
+            }
+            if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
+                std::string verr;
+                if (batch_on() && !vram_paused()) verr = "VRAM: not while batch slots are decoding";
+                else vram_command(line, verr);
+                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                return true;
+            }
+#if defined(STRATA_HAVE_VISION_GPU)
+            if (line.rfind("VENC ", 0) == 0) {   // --vision-gpu (above): a picture, between requests
+                std::string verr;
+                if (batch_on() && !vram_paused()) verr = "VENC: not while batch slots are decoding";
+                else venc_command(line, verr);
+                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                return true;
+            }
+#endif
+            return false;
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
+            if (vram_paused()) {   // BPAUSE: no window starts (every loop enters here); true = a fine no-op
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return true;
+            }
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
@@ -18457,6 +18507,10 @@ int main(int argc, char** argv) {
         strata::program::PipeProbe p4(n_pipe, pg.size());
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
+            if (vram_paused()) {   // BPAUSE: no stage moves while the windows are frozen; true = a fine no-op
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return true;
+            }
             ++pipe_tick;
             const strata::program::PipeProbe::PumpScope p4_scope(p4);
             if (p4.timing()) {
@@ -18823,6 +18877,9 @@ int main(int argc, char** argv) {
                 if (seconds >= 0 && std::chrono::duration<double>(Clock::now() - t0).count() >= seconds) return false;
             }
         };
+        // BPAUSE <ms>: the batch windows freeze for that long, so a VRAM/VENC lands between them while the
+        // slots stay alive.  The TTL is the safety valve: a requester that dies without BPAUSE 0 cannot
+        // freeze the decode for good.
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -18835,6 +18892,10 @@ int main(int argc, char** argv) {
                 if (!try_next_line(line)) {
                     if (pressure_ms > 0 && Clock::now() - pressure_at >= std::chrono::milliseconds(pressure_ms))
                         ram_pressure("between batch windows");
+                    if (vram_paused()) {   // frozen windows; stdin stays open (VRAM/BPAUSE are read by the dispatch below)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        continue;
+                    }
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
@@ -18897,24 +18958,7 @@ int main(int argc, char** argv) {
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
                 continue;
             }
-            if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
-                std::string verr;
-                if (batch_on()) verr = "VRAM: not while batch slots are decoding";
-                else vram_command(line, verr);
-                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
-                std::fflush(stdout);
-                continue;
-            }
-#if defined(STRATA_HAVE_VISION_GPU)
-            if (line.rfind("VENC ", 0) == 0) {   // --vision-gpu (above): a picture, between requests
-                std::string verr;
-                if (batch_on()) verr = "VENC: not while batch slots are decoding";
-                else venc_command(line, verr);
-                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
-                std::fflush(stdout);
-                continue;
-            }
-#endif
+            if (ctrl_cmd(line)) continue;
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
             if (!adapt_tick(true)) {
@@ -21285,6 +21329,7 @@ int main(int argc, char** argv) {
                         }
                         std::lock_guard<std::mutex> lk(in_mu);   // a BSTOP that came meanwhile ends its slot at its next window
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
+                            if (bpause_cmd(*it)) { it = in_lines.erase(it); continue; }   // BPAUSE: the freeze command is safe to read even while this loop streams
                             if (it->rfind("BSTOP ", 0) == 0) {
                                 const int b = std::atoi(it->c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
@@ -21579,6 +21624,7 @@ int main(int argc, char** argv) {
                             // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD ends the read at
                             // its next chunk
                             for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                if (bpause_cmd(*it)) { it = in_lines.erase(it); continue; }   // BPAUSE: the freeze command is safe to read even while this loop streams
                                 if (it->rfind("BSTOP ", 0) == 0) {
                                     const int b = std::atoi(it->c_str() + 6);
                                     if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
@@ -21707,6 +21753,7 @@ int main(int argc, char** argv) {
                     {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD is for this read
                         std::lock_guard<std::mutex> lk(in_mu);
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
+                            if (bpause_cmd(*it)) { it = in_lines.erase(it); continue; }   // BPAUSE: the freeze command is safe to read even while this loop streams
                             if (it->rfind("BSTOP ", 0) == 0) {
                                 const int b = std::atoi(it->c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
