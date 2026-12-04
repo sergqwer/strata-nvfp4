@@ -92,6 +92,7 @@
 #include "strata/core/rope_dynamic.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
@@ -1260,6 +1261,7 @@ void usage() {
                  "                       VRAM; default fp16 until gate G-C accepts int8\n"
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
+                 "  --kv fp8             E4M3 K and V with one fp16 scale per 64 values (int8's bytes, CUDA-tested; prompt attention on fp16 tensor cores)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
@@ -5030,17 +5032,19 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0 or k8v4\n");
         return 2;
     }
-    strata::core::qsa_set_kv_int8(o.kv == "int8");
+    // --kv fp8 (upstream lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
+    strata::kernels::kv_set_fp8(o.kv == "fp8");
+    strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");
     // INT8 K/V through the Hadamard rotation --kv q4_0 already uses - on by default in this fork: first-token KL to
     // fp16 K/V on an NVFP4 pack 0.0066 -> 0.0051 (upstream keeps it opt-in: on IQ2_XS 0.0022 -> 0.0054).
-    // STRATA_KV_ROT=0 stores them as they are
+    // STRATA_KV_ROT=0 stores them as they are.  Never with --kv fp8 (upstream's fp8 path stores unrotated values)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
-    strata::core::qsa_set_kv_int8_rotate(kv_rot == nullptr || kv_rot[0] != '0');   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_int8_rotate((kv_rot == nullptr || kv_rot[0] != '0') && o.kv != "fp8");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
