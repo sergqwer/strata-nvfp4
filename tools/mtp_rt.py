@@ -68,7 +68,13 @@ def main() -> int:
     tens = {t.name: t for t in r.tensors}
     gu = np.asarray(tens["mtp.layers.0.mlp.experts.gate_up_proj"].data)
     dn = np.asarray(tens["mtp.layers.0.mlp.experts.down_proj"].data)
-    assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+    # The sizes from the tensors (gu: [NE, 2*FF, row], dn: [NE, H, row]): Flash-Next's 2560/640/512 above, Qwen4-35B's
+    # 2048/512/256 (upstream 30c86c596; the fork's drafter reads Q2_0 experts only, upstream's native-expert drafter #6582 is not ported).
+    global H, FF, NE, BLOB
+    NE, FF, H = int(gu.shape[0]), int(gu.shape[1]) // 2, int(dn.shape[1])
+    BLOB = 3 * (H * FF * 18 // 64)
+    # Q2_0 rows: 64-element blocks of 18 bytes (Flash-Next: 720 = 2560/64*18 and 180 = 640/64*18)
+    assert gu.shape == (NE, 2 * FF, H // 64 * 18) and dn.shape == (NE, H, FF // 64 * 18), (gu.shape, dn.shape)
     with open(out / "experts.bin", "wb") as f:
         for e in range(NE):
             f.write(blob_of(gu[e], dn[e]))
