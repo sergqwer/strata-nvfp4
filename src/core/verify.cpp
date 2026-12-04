@@ -39,6 +39,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -2576,7 +2577,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          !always_publish_;
 #endif
         bool sg_ready = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+        // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (upstream qwen4-opt a389331b9) the 256 x 8 for 1+ rows
+        // (upstream's fused router + resident plan launch, route_and_plan_256x8, is not ported: the plan stays its own launch, same result)
+        const bool route_native_multi = dec_batch && w_router != nullptr && native_router_enabled() &&
+#ifdef STRATA_Q4_OPT
+                                        ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
+#else
+                                        n > 1 && NE == 512 && K == 10;
+#endif
+        if (route_native_multi) {
             try {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -2585,6 +2594,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
+#ifdef STRATA_Q4_OPT
+                if (NE == 256) native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);   // qwen4-opt: top-8 on the logits
+                else
+#endif
                 if (rdb) native_route_doorbell_res(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, xm, rdb_res, (int) g.n_expert,
                                                    (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
                 else native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
@@ -2604,7 +2617,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) route_native_multi, (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
