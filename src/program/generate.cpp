@@ -5036,7 +5036,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0 or k8v4\n");
         return 2;
     }
-    // --kv fp8 (upstream lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
+    if (o.kv == "fp8" && !strata::kernels::kKvFp8Built) {
+        std::fprintf(stderr, "strata generate: --kv fp8 is not built into this engine (the q4_lite geometry builds have it)\n");
+        return 2;
+    }
+        // --kv fp8 (upstream lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
     strata::kernels::kv_set_fp8(o.kv == "fp8");
     strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");
