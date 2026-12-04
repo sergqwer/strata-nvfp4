@@ -20,6 +20,8 @@ Settings (environment, all optional):
   BUILD_JOBS          compile jobs (default 6: the CUDA compiler takes several GB of RAM per job)
   COMMIT              the source commit for the build id (default: git rev-parse HEAD; required in a tree without .git)
   STRATA_GGML_DIR     a llama.cpp checkout to take ggml (and the reader's sources) from instead (an override, kept for two releases)
+  SHAPE               the engine of a model shape (SHAPE=q4_lite): configures -DSTRATA_GEOMETRY=<SHAPE> and checks `strata.exe --geometry`
+                      (upstream 450e9c707; this fork packages it like the default engine)
 """
 from __future__ import annotations
 
@@ -163,6 +165,14 @@ def main(argv: list[str]) -> int:
     out = Path(os.environ.get("OUT") or src / ("out-engine-win-" + variant))
     jobs = os.environ.get("BUILD_JOBS") or "6"
     extra = (os.environ.get("STRATA_CMAKE_EXTRA") or "").split()
+    shape = os.environ.get("SHAPE", "")        # the engine of a model shape (SHAPE=q4_lite): its own component, as tools/packaging/shape_build.sh does on Linux
+    if shape:
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", shape):
+            fail("SHAPE=%s is not a geometry name (lower case, digits and _, like q4_lite)" % shape)
+        if not any(x.startswith("-DSTRATA_GEOMETRY") for x in extra):     # a header named there (a file made from the model's GGUF) has its own kGeometryName, checked below
+            if not (src / "include" / "strata" / "core" / "geometries" / (shape + ".hpp")).is_file():
+                fail("no header include/strata/core/geometries/%s.hpp; name the model's header with STRATA_CMAKE_EXTRA=-DSTRATA_GEOMETRY_FILE=<path>" % shape)
+            extra.append("-DSTRATA_GEOMETRY=" + shape)
     version, commit = project_version(src), source_commit(src)
     cuda = find_cuda(variant)
     env = msvc_env()
@@ -174,6 +184,11 @@ def main(argv: list[str]) -> int:
     targets = engine_targets(cmake, build, env)
     print("engine targets: " + " ".join(targets), flush=True)
     run([cmake, "--build", str(build), "-j", jobs, "--target", *targets], env)
+    if shape:
+        named = subprocess.run([str(build / "strata.exe"), "--geometry"], capture_output=True, text=True, env=env, errors="replace").stdout.splitlines()
+        if (named[0].strip() if named else "") != shape:
+            fail("the engine built here says --geometry %r, not %r (the header's kGeometryName must be the shape's name)" % (named[0] if named else "", shape))
+        print("the engine is built for %s (strata.exe --geometry)" % shape, flush=True)
 
     stage = Path(tempfile.mkdtemp(prefix="strata-engine-stage-"))
     try:
@@ -193,6 +208,8 @@ def main(argv: list[str]) -> int:
                *[x for a in archs for x in ("--arch", "sm_%d" % a)], "--arch", "compute_%d" % archs[-1], "--min-driver", "nvidia=" + mindriver,
                "--variant", variant, "--platform", "windows-x86_64", "--build-id", "%s+cuda%s" % (commit[:12], cu),
                "--include", "strata-vision.exe", "--include", "strata_kq.dll"]
+        if shape:
+            cmd += ["--shape", shape]
         run(cmd, env)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
