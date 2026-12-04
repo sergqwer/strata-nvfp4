@@ -206,6 +206,46 @@ class Tokenizer:
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)
 
+    @classmethod
+    def from_hf(cls, tokenizer_json, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> "Tokenizer":
+        """Load a Hugging Face `tokenizer.json` (or HF directory containing `tokenizer.json`)."""
+        p = pathlib.Path(tokenizer_json)
+        if p.is_dir():
+            p = p / "tokenizer.json"
+        t = json.loads(p.read_text(encoding="utf-8"))
+        m = t["model"]
+        if m.get("type") != "BPE":
+            raise ValueError("expected a BPE tokenizer.json, got %r" % m.get("type"))
+        ids = dict(m["vocab"])
+        types: dict[int, int] = {}
+        for a in t.get("added_tokens", []):
+            ids[a["content"]] = a["id"]
+            types[a["id"]] = 3 if a.get("special") else 4
+        n = max(ids.values()) + 1
+        tokens: list[str | None] = [None] * n
+        for tok, i in ids.items():
+            tokens[i] = tok
+        holes = [i for i, x in enumerate(tokens) if x is None]
+        if holes:
+            raise ValueError("tokenizer.json leaves %d ids without a token (first %d)" % (len(holes), holes[0]))
+        merges = [mg if isinstance(mg, str) else " ".join(mg) for mg in m["merges"]]
+        sp = dict(special_ids or {})
+        tok_cfg = p.parent / "tokenizer_config.json"
+        if not sp and tok_cfg.is_file():
+            try:
+                tc = json.loads(tok_cfg.read_text(encoding="utf-8"))
+                eos = tc.get("eos_token")
+                if isinstance(eos, dict):
+                    eos = eos.get("content")
+                if isinstance(eos, str) and eos in ids:
+                    sp["tokenizer.ggml.eos_token_id"] = int(ids[eos])
+            except Exception:
+                pass
+        tk = cls([str(x) for x in tokens], merges, [types.get(i, 1) for i in range(n)], pre, sp)
+        if m.get("ignore_merges") is True:
+            tk.ignore_merges = True
+        return tk
+
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
         """Merge `word` (already byte-mapped) by LOWEST RANK first, repeatedly - not left to right.
