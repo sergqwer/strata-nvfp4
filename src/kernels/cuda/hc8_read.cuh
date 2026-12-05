@@ -29,7 +29,8 @@ constexpr int PRS = LR + HC;         // partial rows per (token, slice)
 constexpr int UPC = 16;              // up block columns (x 4 streams = 64 rows, 8 a warp)
 constexpr int UPB = N / UPC;         // 160 up blocks
 constexpr int UPR = LR / 32;         // scales per up row (10)
-constexpr int NSLOT = 8;             // counter sets (one per stream that reads)
+constexpr int NSLOT = 64;            // counter sets (one per stream that reads: verifier, MTP, every batch slot's stream;
+                                     // 8 overflowed with --batch 8 + the MTP drafter, qwen4-int merge 2026-12-06)
 static_assert(N % SL == 0 && LR % RPB == 0 && SL == 32 * 16, "hc8 down geometry");
 // Any low rank that is a multiple of 64 from 256 to 512 (Flash-Next 320: the quarter-row up kernel's 5 x 16 codes a lane;
 // q4_lite 256: 4 x 16), 4 streams of 16 up columns.  The INJF down variant (STRATA_HC8_DOWN=1) needs LR % 40 == 0 (kInjfOk).
