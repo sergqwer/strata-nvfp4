@@ -836,7 +836,13 @@ struct Options {
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
+#if defined(STRATA_GPU_METAL)
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
+#else
+    // this fork (2026-12-05, the owner): int8 K/V by default - half fp16's bytes, faster to read, and with KV streaming the
+    // blocks that cross PCIe are half as large (Qwen4 512K: 10.1 GiB fp16 -> ~5.2 GiB int8); --kv fp16 keeps the old storage
+    std::string kv = "int8";           ///< plan v0.3 P7: KV storage, int8 (this fork's default) or fp16 / fp8 / q4_0 / k8v4
+#endif
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_resident_given = false;    ///< --kv-resident / --no-kv-stream named: no automatic KV streaming
     bool kv_grow = true;               ///< the elastic K/V (kvg_ensure): on in the fork (--no-kv-grow, STRATA_KV_GROW=0)
@@ -1259,7 +1265,7 @@ void usage() {
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
                  "  --kv fp16|int8       KV storage (plan v0.3 P7): int8 codes + fp16 scale per 64 values, half the\n"
-                 "                       VRAM; default fp16 until gate G-C accepts int8\n"
+                 "                       VRAM; default int8 in this fork (fp16 on Metal); --kv fp16 for the old storage\n"
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
 #if defined(STRATA_KV_FP8)

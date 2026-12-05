@@ -125,6 +125,13 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
                     // 16K chunk, x2 interleaved: select 318 -> 198 ms, GDN in-proj 504 -> 392, prompt 16338 -> 17718 tok/s
                     {"STRATA_QSA_I8", "1"},
                     {"STRATA_DENSE_F16C", "1"},
+                    // decode round 5 F2 on Qwen4 (shape-generic): past 24576 cells the decode windows take the long-context
+                    // select graphs with the DX block scorer (each pooled key read once for all of a window's queries, same ids).
+                    // Qwen4 Geode q4i, --kv int8 + KV streaming, 512K prompt, 256 tokens: plain 220 -> 243 tok/s, MTP --spec 3
+                    // 333 -> 378 (short-context MTP 493: the 4K -> 512K drop 32% -> 23%).  Short prompts never reach the threshold.
+                    {"STRATA_SELECT_LONG", "1"},
+                    {"STRATA_SCORES_DX", "1"},
+                    {"STRATA_SELECT_LONG_AT", "24576"},
                 };
                 return t;
             }
