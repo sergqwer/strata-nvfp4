@@ -1842,11 +1842,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #endif
 #if !defined(STRATA_USE_HIP)
     // qwen4-q4i: a dense Q4I projection of a prompt chunk on Q4I's int8 MMQ (W4A8, decode's dense precision class) instead of
-    // the FP16 dequant + cuBLAS; STRATA_DENSE_Q4I_MMQ=0 keeps the FP16 path, =N takes it from N rows (default 64)
+    // the FP16 dequant + cuBLAS.  OPT-IN, STRATA_DENSE_Q4I_MMQ=N (from N rows): slower on the 5090 (16K chunk: GDN in-projections 121 -> 137 ms)
     if (ggml_type == 99 && beta == 0.0f) {
         static const int64_t q4i_min = [] {
             const char* v = std::getenv("STRATA_DENSE_Q4I_MMQ");
-            return v == nullptr || v[0] == '\0' ? (int64_t) 64 : (std::atoll(v) <= 0 ? (int64_t) -1 : (int64_t) std::atoll(v));
+            return v == nullptr || v[0] == '\0' || std::atoll(v) <= 0 ? (int64_t) -1 : (int64_t) std::atoll(v);
         }();
         if (q4i_min > 0 && T >= q4i_min && strata::prefill::mmq::built() && strata::prefill::mmq::fits(99, N)) {
             int ns = 0;
