@@ -347,3 +347,8 @@
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
 #endif
+
+// Strata Q4I (GGML_TYPE_Q4I): only x86 has its own vec_dot (arch/x86/quants.c); every other target takes the generic one
+#if defined(GGML_CPU_GENERIC) || !(defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64))
+#define ggml_vec_dot_q4i_q8_0_generic ggml_vec_dot_q4i_q8_0
+#endif

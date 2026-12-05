@@ -564,6 +564,17 @@ static inline uint8_t ggml_fp32_to_ue4m3(float x) {
     return (uint8_t) ((ue4m3_exp << 3) | ue4m3_man);
 }
 
+// Strata Q4I: signed E4M3FN (the sign bit used), NOT halved (Q4I's levels are c - 8, not doubled); NaN (0x7F/0xFF) -> 0
+static inline float ggml_e4m3_signed_to_fp32(uint8_t x) {
+    const uint8_t m = x & 0x7F;
+    const float mag = m == 0x7F ? 0.0f : 2.0f * ggml_ue4m3_to_fp32(m);
+    return (x & 0x80) ? -mag : mag;
+}
+
+static inline uint8_t ggml_fp32_to_e4m3_signed(float x) {
+    return x < 0.0f ? (uint8_t) (0x80 | ggml_fp32_to_ue4m3(-x)) : ggml_fp32_to_ue4m3(x);
+}
+
 /**
  * Converts brain16 to float32.
  *

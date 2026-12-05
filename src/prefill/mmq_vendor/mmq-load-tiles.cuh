@@ -1695,6 +1695,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// Strata: the int8 NVFP4 tile's value and scale decoders.  mmq_q4i_w4a8.cu defines them as Q4I's (levels c - 8, signed E4M3
+// scale, not halved) before including this file, and compiles the NVFP4 instance on Q4I blocks (the same block layout).
+#ifndef STRATA_NVFP4_TILE_VALS
+#define STRATA_NVFP4_TILE_VALS(q)  get_int_from_table_16((q), kvalues_mxfp4)
+#define STRATA_NVFP4_TILE_SCALE(d) ggml_cuda_ue4m3_to_fp32(d)
+#endif
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kb0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
@@ -1739,8 +1745,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
-            int2 q0 = get_int_from_table_16(src_qs[2 * sub + 0], kvalues_mxfp4);
-            int2 q1 = get_int_from_table_16(src_qs[2 * sub + 1], kvalues_mxfp4);
+            int2 q0 = STRATA_NVFP4_TILE_VALS(src_qs[2 * sub + 0]);
+            int2 q1 = STRATA_NVFP4_TILE_VALS(src_qs[2 * sub + 1]);
             if (!in) {
                 q0 = make_int2(0, 0);
                 q1 = make_int2(0, 0);
@@ -1751,14 +1757,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             x_qs[i*sram_stride + kqs + 4 * sub + 1] = q1.x;
             x_qs[i*sram_stride + kqs + 4 * sub + 2] = q0.y;
             x_qs[i*sram_stride + kqs + 4 * sub + 3] = q1.y;
-            const float dsc = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
+            const float dsc = STRATA_NVFP4_TILE_SCALE(bxi->d[sub]);
             x_df[i*sram_stride + ksc + sub] = in ? dsc : 0.0f;
 #else
             x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 0] = q0.x;
             x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 1] = q1.x;
             x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 2] = q0.y;
             x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 3] = q1.y;
-            x_df[i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc + sub] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
+            x_df[i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc + sub] = STRATA_NVFP4_TILE_SCALE(bxi->d[sub]);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         }
     }

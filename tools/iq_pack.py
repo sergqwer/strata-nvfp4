@@ -201,6 +201,7 @@ ROLES = ("gate", "up", "down")
 N_EXPERT = 512
 ALIGN = 64
 NVFP4_TAIL = 16          # {s_gate, s_up, s_down, 0} after an NVFP4 expert blob
+TAIL_TYPES = ("NVFP4", "Q4I")   # expert formats with a per-expert FP32 global per projection (Q4I: Geode q4i, the same tail)
 
 
 def read_index(path: pathlib.Path):
@@ -549,14 +550,14 @@ def expert_layout(model: Model, src: pathlib.Path):
         if per[0] != per[1] or ts[0].type_name != ts[1].type_name:
             return "layer %d: gate and up differ in type" % l
         blob = per[0] + per[1] + per[2]
-        nvfp4 = ts[0].type_name == "NVFP4" or ts[2].type_name == "NVFP4"
+        nvfp4 = ts[0].type_name in TAIL_TYPES or ts[2].type_name in TAIL_TYPES
         if nvfp4:
             # NVFP4 (ModelOpt) carries one F32 weight_scale_2 per expert and projection, which the block format has
             # no room for. Each blob gets a 16-byte tail {s_gate, s_up, s_down, 0} so every consumer that already
             # moves whole blobs (the arena, the device cache, the prefill staging, a second GPU) moves the scales
             # with the weights; the gate/up kernels read it. See tools/nvfp4_convert.py.
             # a mixed expert (e.g. NVFP4 gate/up + Q8_0 down) has the tail too, with 1.0 for the other projection
-            if any(t.type_name == "NVFP4" and "blk.%d.ffn_%s_exps.scale" % (l, r) not in T for t, r in zip(ts, ROLES)):
+            if any(t.type_name in TAIL_TYPES and "blk.%d.ffn_%s_exps.scale" % (l, r) not in T for t, r in zip(ts, ROLES)):
                 return "layer %d: NVFP4 experts without their .scale tensors" % l
             blob += NVFP4_TAIL
         layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, ts))
@@ -720,7 +721,7 @@ def main() -> int:
         print(got)
         return 1
     layout, text, n_expert, offset = got
-    if any(t.type_name == "NVFP4" for *_, ts in layout for t in ts):
+    if any(t.type_name in TAIL_TYPES for *_, ts in layout for t in ts):
         a.experts_bin = True   # the GGUF holds the weights without the scale tails: the engine must read experts.bin
     # ---- prism.hadamard: rotated experts need hadamard.txt beside native_experts.txt, which becomes v5 so an engine
     # that cannot rotate refuses the pack (instead of running the folded experts on unrotated activations)
@@ -747,18 +748,21 @@ def main() -> int:
         """(n_expert, NVFP4_TAIL) bytes {s_gate, s_up, s_down, 0} of a layer with an NVFP4 projection; a projection in
         another format gets exactly 1.0 (the engine multiplies by the tail unconditionally). None for a bad scale."""
         s = [np.frombuffer(model.bytes("blk.%d.ffn_%s_exps.scale" % (l, r)).tobytes(), dtype=np.float32)
-             if t.type_name == "NVFP4" else np.ones(n_expert, dtype=np.float32) for t, r in zip(ts, ROLES)]
+             if t.type_name in TAIL_TYPES else np.ones(n_expert, dtype=np.float32) for t, r in zip(ts, ROLES)]
         tail = np.zeros((n_expert, NVFP4_TAIL // 4), dtype=np.float32)
         tail[:, 0], tail[:, 1], tail[:, 2] = s[0], s[1], s[2]
-        if not np.isfinite(tail).all() or (tail[:, :3] <= 0).any():
-            print("layer %d: a non-finite or non-positive NVFP4 scale" % l)
+        # NVFP4's weight_scale_2 is positive; Q4I's global may carry a sign (its block scales are signed E4M3), never 0
+        bad = [(t.type_name == "NVFP4" and (tail[:, i] <= 0).any()) or (t.type_name == "Q4I" and (tail[:, i] == 0).any())
+               for i, t in enumerate(ts)]
+        if not np.isfinite(tail).all() or any(bad):
+            print("layer %d: a non-finite, zero or (NVFP4) negative expert scale" % l)
             return None
         return tail.view(np.uint8)
 
     def layer_blobs(l, blob, ts):
         """(n_expert, blob): gate | up | down [| the NVFP4 scale tail] per expert; None for a bad NVFP4 scale."""
         parts = [model.bytes(t.name).reshape(n_expert, -1) for t in ts]
-        if any(t.type_name == "NVFP4" for t in ts):
+        if any(t.type_name in TAIL_TYPES for t in ts):
             tail = nvfp4_tails(l, ts)
             if tail is None:
                 return None
@@ -776,7 +780,7 @@ def main() -> int:
                 for e in (0, n_expert - 1):
                     f.seek(off + e * blob)
                     want_blob = b"".join(model.bytes(t.name).reshape(n_expert, -1)[e].tobytes() for t in ts)
-                    if any(t.type_name == "NVFP4" for t in ts):
+                    if any(t.type_name in TAIL_TYPES for t in ts):
                         tail = nvfp4_tails(l, ts)
                         want_blob += tail[e].tobytes() if tail is not None else b""
                     if f.read(blob) != want_blob:

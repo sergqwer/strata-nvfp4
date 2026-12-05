@@ -110,6 +110,7 @@ macro(strata_cuda_mmq)
     # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_iq4_w4a8.cu
                 src/prefill/mmq_nvfp4_w4a8.cu src/prefill/mmq_q8_0_xp.cu   # strata-nvfp4: Q8_0 read in place
+                src/prefill/mmq_q4i_w4a8.cu   # Q4I experts: the NVFP4 W4A8 instance with Q4I's tile decode
                 src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
     # P4-SPLIT: Strata's own prompt kernels (the fused int8 experts) are a library of their own, strata_pf_own, so that a
     # build without llama.cpp's MMQ keeps them.  With MMQ they are compiled with strata_mmq's command line (strata_pf_own_mirror

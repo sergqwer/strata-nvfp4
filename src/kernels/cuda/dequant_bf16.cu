@@ -5,6 +5,8 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/tc_sm75.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"   // native_q4i_scale: a Q4I matrix's global
+#include "strata/quant/q4i.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/sm120_series.hpp"
 
@@ -327,8 +329,33 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
 
+// Q4I (99): one thread per 32 values (half a 64-value block), (c - 8) * e4m3(d[s]) * the matrix's global of that row
+// (scale[0] when n_scale == 1; none registered: 1)
+template <typename T>
+__global__ void dequant_q4i_kernel(const uint8_t* __restrict__ p, int64_t row_bytes, int64_t row0, int64_t rows, int64_t gpr,
+                                   int64_t ld, T* __restrict__ out, const float* __restrict__ scale, int n_scale) {
+    const int64_t g = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= rows * gpr) return;
+    const int64_t r = g / gpr, c = g % gpr;
+    const uint8_t* b = p + (row0 + r) * row_bytes + (c / 2) * 36;
+    const float gs = scale == nullptr ? 1.0f : scale[n_scale == 1 ? 0 : row0 + r];
+    T* o = out + r * ld + c * 32;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int s = 2 * (int) (c & 1) + h;
+        const float d = strata::quant::q4i_e4m3_to_f32(b[s]) * gs;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t q = b[4 + 8 * s + j];
+            put(o, 16 * h + j, (float) ((q & 0x0F) - 8) * d);
+            put(o, 16 * h + j + 8, (float) ((q >> 4) - 8) * d);
+        }
+    }
+}
+
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
+    case 99: block_elems = 64; block_bytes = 36; return true;   // Q4I
     case 2: block_elems = 32; block_bytes = 18; return true;
     case 6: block_elems = 32; block_bytes = 22; return true;
     case 7: block_elems = 32; block_bytes = 24; return true;
@@ -358,6 +385,15 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
+    if (type == 99) {   // Q4I: its own kernel, the matrix's global folded in (keyed by the matrix's base pointer)
+        int ns = 0;
+        const float* sc = native_q4i_scale(blocks, &ns);
+        if (sc != nullptr && ns != 1 && row0 + rows > ns) { std::fprintf(stderr, "dequant: a Q4I scale of %d rows\n", ns); std::exit(1); }
+        dequant_q4i_kernel<T><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out, sc, ns);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
     if (type == 8 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
         (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
         dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);

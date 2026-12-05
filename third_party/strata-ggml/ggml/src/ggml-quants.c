@@ -416,6 +416,33 @@ void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RE
     }
 }
 
+// Strata Q4I: per 16 values d = the largest-magnitude value / -8 as signed E4M3 (Geode's rule: that value lands on code 0),
+// code = clamp(round(x / d) + 8, 0, 15); NVFP4's nibble order (value j low nibble of qs[8 s + j], value j + 8 high nibble)
+void quantize_row_q4i_ref(const float * GGML_RESTRICT x, block_q4i * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_Q4I == 0);
+    const int nb = k / QK_Q4I;
+    for (int i = 0; i < nb; i++) {
+        for (int s = 0; s < QK_Q4I / QK_Q4I_SUB; s++) {
+            const float * xb = x + i*QK_Q4I + s*QK_Q4I_SUB;
+            float big = 0.0f;
+            for (int j = 0; j < QK_Q4I_SUB; j++) {
+                if (fabsf(xb[j]) > fabsf(big)) big = xb[j];
+            }
+            const uint8_t e = ggml_fp32_to_e4m3_signed(big / -8.0f);
+            y[i].d[s] = e;
+            const float d = ggml_e4m3_signed_to_fp32(e);
+            const float id = d != 0.0f ? 1.0f/d : 0.0f;
+            for (int j = 0; j < QK_Q4I_SUB/2; ++j) {
+                int c0 = (int) roundf(xb[j] * id) + 8;
+                int c1 = (int) roundf(xb[j + QK_Q4I_SUB/2] * id) + 8;
+                c0 = c0 < 0 ? 0 : c0 > 15 ? 15 : c0;
+                c1 = c1 < 0 ? 0 : c1 > 15 ? 15 : c1;
+                y[i].qs[s*(QK_Q4I_SUB/2) + j] = (uint8_t) (c0 | (c1 << 4));
+            }
+        }
+    }
+}
+
 void dequantize_row_q1_0(const block_q1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK1_0;
 
@@ -606,6 +633,22 @@ void dequantize_row_nvfp4(const block_nvfp4 * GGML_RESTRICT x, float * GGML_REST
 
                 yb[j + 0       ] = v0*d;
                 yb[j + qk_sub/2] = v1*d;
+            }
+        }
+    }
+}
+
+void dequantize_row_q4i(const block_q4i * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_Q4I == 0);
+    const int nb = k / QK_Q4I;
+    for (int i = 0; i < nb; i++) {
+        for (int s = 0; s < QK_Q4I / QK_Q4I_SUB; s++) {
+            const float d = ggml_e4m3_signed_to_fp32(x[i].d[s]);
+            float * yb = y + i*QK_Q4I + s*QK_Q4I_SUB;
+            for (int j = 0; j < QK_Q4I_SUB/2; ++j) {
+                const uint8_t q = x[i].qs[s*(QK_Q4I_SUB/2) + j];
+                yb[j + 0           ] = kvalues_q4i[q & 0x0F]*d;
+                yb[j + QK_Q4I_SUB/2] = kvalues_q4i[q >>   4]*d;
             }
         }
     }
@@ -2303,6 +2346,12 @@ size_t quantize_mxfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     GGML_UNUSED(quant_weights);
     quantize_row_mxfp4_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_MXFP4, n_per_row);
+}
+
+size_t quantize_q4i(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_q4i_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_Q4I, n_per_row);
 }
 
 size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5561,6 +5610,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp4, data, nb);
             } break;
+        case GGML_TYPE_Q4I:   // Strata: signed E4M3 scales, every byte a value (0x7F / 0xFF read as 0)
         case GGML_TYPE_NVFP4:
             {
                 // UE4M3 scales are uint8_t — all byte values are valid

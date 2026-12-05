@@ -23,4 +23,11 @@ void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale = 1.f);
 
+/// Q4I (include/strata/quant/q4i.hpp): the same rows with the levels c - 8 and the signed E4M3 scales; every row bit-equal
+/// to ggml_vec_dot_q4i_q8_0's AVX2 path (and strata::quant's avx2 dot).  nvfp4_256_fits decides the width for both.
+void q4i_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                     float* const* ff, int r0, int r1, float s_gate, float s_up);
+void q4i_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                  int r0, int r1, float scale = 1.f);
+
 }  // namespace strata::kernels::cpu

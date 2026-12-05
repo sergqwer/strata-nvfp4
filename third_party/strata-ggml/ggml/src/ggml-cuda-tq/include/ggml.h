@@ -436,7 +436,8 @@ extern "C" {
         GGML_TYPE_TQP5    = 147, // Gyro-L pair trellis (the same fork's 147-149)
         GGML_TYPE_TQP6    = 148,
         GGML_TYPE_TQP7    = 149,
-        GGML_TYPE_COUNT   = 43,
+        GGML_TYPE_Q4I     = 99,  // Strata: Geode q4i (NVFP4's block, levels c-8, signed E4M3 scales); id far from upstream's next
+        GGML_TYPE_COUNT   = 100,
     };
 
     // [TAG_GGML_PREC]

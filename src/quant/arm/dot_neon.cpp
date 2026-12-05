@@ -25,6 +25,7 @@ const DotKernel kTable[] = {
     ENTRY(Q5_K, Q8_K, q5_K_q8_K),   ENTRY(Q6_K, Q8_K, q6_K_q8_K),   ENTRY(IQ1_S, Q8_K, iq1_s_q8_K),  ENTRY(IQ1_M, Q8_K, iq1_m_q8_K),
     ENTRY(IQ2_XXS, Q8_K, iq2_xxs_q8_K), ENTRY(IQ2_XS, Q8_K, iq2_xs_q8_K), ENTRY(IQ2_S, Q8_K, iq2_s_q8_K),
     ENTRY(IQ3_XXS, Q8_K, iq3_xxs_q8_K), ENTRY(IQ3_S, Q8_K, iq3_s_q8_K), ENTRY(IQ4_XS, Q8_K, iq4_xs_q8_K),
+    {generic::dot_q4i_q8_0_generic, Type::Q4I, Type::Q8_0, Arith::Neon, Isa::Scalar, "neon_q4i_generic"},   // Q4I: no NEON branch yet
 };
 #undef ENTRY
 }  // namespace

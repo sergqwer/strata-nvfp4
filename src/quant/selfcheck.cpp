@@ -45,6 +45,7 @@ std::vector<uint8_t> make_weights(Type t, int n, Rng& r) {
             case Type::IQ4_NL: blk<block_iq4_nl>(row, i)->d = kH1; break;
             case Type::MXFP4: blk<block_mxfp4>(row, i)->e = 127; break;
             case Type::NVFP4: for (int j = 0; j < 4; ++j) blk<block_nvfp4>(row, i)->d[j] = 0x38; break;
+            case Type::Q4I: for (int j = 0; j < 4; ++j) blk<block_q4i>(row, i)->d[j] = (uint8_t) (j & 1 ? 0xB8 : 0x38); break;   // signed scales
             case Type::Q2_K: blk<block_q2_K>(row, i)->d = kH1, blk<block_q2_K>(row, i)->dmin = kH05; break;
             case Type::Q3_K: blk<block_q3_K>(row, i)->d = kH1; break;
             case Type::Q4_K: blk<block_q4_K>(row, i)->d = kH1, blk<block_q4_K>(row, i)->dmin = kH05; break;

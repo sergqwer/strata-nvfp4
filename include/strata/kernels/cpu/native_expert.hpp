@@ -56,7 +56,10 @@ struct NativeFmt {
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
 };
 constexpr int kNvfp4Type = 40;
-constexpr size_t kNvfp4Tail = 16;
+constexpr int kQ4iType = 99;        ///< Q4I (include/strata/quant/q4i.hpp): NVFP4's block, levels c - 8, signed E4M3 scales
+constexpr size_t kNvfp4Tail = 16;   ///< {s_gate, s_up, s_down, 0} after down: NVFP4 and Q4I experts
+/// Formats whose expert blobs carry the 16-byte global-scale tail.
+constexpr bool has_scale_tail(int type) { return type == kNvfp4Type || type == kQ4iType; }
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;

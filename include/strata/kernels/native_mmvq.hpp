@@ -157,7 +157,20 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 // Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the byte-count
 // and launch helpers; only the
 // capability query returns false.
+/// Q4I (99, include/strata/quant/q4i.hpp) is also supported: its blocks give (c - 8) * e4m3(d) and the matrix's FP32 global
+/// comes from native_q4i_set_scale below, multiplied on the FP32 output.
 bool native_mmvq_supported(int ggml_type) noexcept;
+/// Q4I dense matrices: the FP32 global of the matrix whose GGUF blocks sit at device pointer `weights` (the base the tensor
+/// was uploaded to), n == 1 (one global) or n == n_out (one per output row: projections merged from separately quantized
+/// matrices, e.g. qkv | z).  The values are copied to the current device; native_mmvq(99, weights, ...) multiplies output
+/// row r by scale[n == 1 ? 0 : r], and dequant_f16 / _bf16 / _f32 (the prompt path's GEMM weights) fold it into each row.
+/// A Q4I matrix without a registered scale runs with 1 (and says so once).  Not safe to call during graph capture.
+bool native_q4i_set_scale(const void* weights, const float* host_scale, int n);
+void native_q4i_clear_scale(const void* weights);
+/// The registered device scale of `weights` (null if none); *n receives its length.
+const float* native_q4i_scale(const void* weights, int* n) noexcept;
+/// y[c * n_out + r] *= scale[n == 1 ? 0 : r] for c < ncols (the Q4I output scale; exposed for the tests).
+void native_scale_rows(float* y, const float* scale, int n_scale, int n_out, int ncols, void* stream);
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);

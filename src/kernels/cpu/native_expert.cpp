@@ -298,7 +298,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
     // NVFP4 in any projection: one scale tail per blob; a mixed expert (e.g. NVFP4 gate/up + Q8_0 down) has 1.0 for
     // the other projection's scale (tools/iq_pack.py), so every path below multiplies by the tail unconditionally
-    if (gu_type == kNvfp4Type || d_type == kNvfp4Type) {
+    if (has_scale_tail(gu_type) || has_scale_tail(d_type)) {   // (Q4I: the same tail)
         f.tail_off = f.bytes;
         f.bytes += kNvfp4Tail;
     }
@@ -621,6 +621,13 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
+    // Q4I: the same 256-bit rows (any AVX2 CPU, the laptop's i5-12500H included), bit-equal to the dot below.
+    // STRATA_NO_Q4I_256=1 falls back to the quant layer's dot.
+    static const bool q4i_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_Q4I_256") == nullptr;
+    if (f.gu_type == kQ4iType && q4i_256 && nvfp4_256_fits(n)) {
+        q4i_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
+        return;
+    }
     const Tr dot = traits(f.gu_type);
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
@@ -698,6 +705,11 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     static const bool nvfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_NVFP4_256") == nullptr;   // see above
     if (f.d_type == kNvfp4Type && nvfp4_256 && nvfp4_256_fits(n)) {
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        return;
+    }
+    static const bool q4i_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_Q4I_256") == nullptr;   // see native_gu_rows
+    if (f.d_type == kQ4iType && q4i_256 && nvfp4_256_fits(n)) {
+        q4i_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
     const Tr dot = traits(f.d_type);

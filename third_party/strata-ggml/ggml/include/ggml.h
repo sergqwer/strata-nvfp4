@@ -430,7 +430,8 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
-        GGML_TYPE_COUNT   = 43,
+        GGML_TYPE_Q4I     = 99,  // Strata: Geode q4i (NVFP4's block, levels c-8, signed E4M3 scales); id far from upstream's next
+        GGML_TYPE_COUNT   = 100,
     };
 
     // [TAG_GGML_PREC]

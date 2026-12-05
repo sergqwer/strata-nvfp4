@@ -197,6 +197,23 @@ void dequant_nvfp4(const block_nvfp4* STRATA_RESTRICT x, float* STRATA_RESTRICT 
     }
 }
 
+// Q4I: (c - 8) * e4m3(d[s]), signed and not halved; NVFP4's nibble order
+void dequant_q4i(const block_q4i* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
+    assert(k % QK_Q4I == 0);
+    const int nb = (int) (k / QK_Q4I);
+    for (int i = 0; i < nb; i++) {
+        for (int s = 0; s < QK_Q4I / QK_Q4I_SUB; s++) {
+            const float d = e4m3s_to_fp32(x[i].d[s]);
+            float * yb = y + i*QK_Q4I + s*QK_Q4I_SUB;
+            for (int j = 0; j < QK_Q4I_SUB/2; ++j) {
+                const uint8_t q = x[i].qs[s*(QK_Q4I_SUB/2) + j];
+                yb[j + 0           ] = kvalues_q4i[q & 0x0F]*d;
+                yb[j + QK_Q4I_SUB/2] = kvalues_q4i[q >>   4]*d;
+            }
+        }
+    }
+}
+
 void dequant_q2_K(const block_q2_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int nb = k / QK_K;
@@ -641,6 +658,7 @@ bool can_dequant(Type t) noexcept {
     case Type::Q8_0:
     case Type::MXFP4:
     case Type::NVFP4:
+    case Type::Q4I:
     case Type::Q2_K:
     case Type::Q3_K:
     case Type::Q4_K:
@@ -670,6 +688,7 @@ bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     case Type::Q8_0: dequant_q8_0((const block_q8_0*) src, dst, n); return true;
     case Type::MXFP4: dequant_mxfp4((const block_mxfp4*) src, dst, n); return true;
     case Type::NVFP4: dequant_nvfp4((const block_nvfp4*) src, dst, n); return true;
+    case Type::Q4I: dequant_q4i((const block_q4i*) src, dst, n); return true;
     case Type::Q2_K: dequant_q2_K((const block_q2_K*) src, dst, n); return true;
     case Type::Q3_K: dequant_q3_K((const block_q3_K*) src, dst, n); return true;
     case Type::Q4_K: dequant_q4_K((const block_q4_K*) src, dst, n); return true;

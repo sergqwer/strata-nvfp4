@@ -34,6 +34,9 @@ inline const char* type_label(int t) {
     return t == 144 ? "tq2_t" : t == 145 ? "tqk6" : t == 146 ? "tqk7"
          : t == 147 ? "tqp5" : t == 148 ? "tqp6" : t == 149 ? "tqp7" : ggml_type_name((ggml_type) t);
 }
+// Q4I (99) runs NVFP4's int8 MMQ instance (mmq_q4i_w4a8.cu: the same block, its own tile decode), so its tile configs, q8_1
+// layout and activation quantizer are NVFP4's; it is never an FP4-activation product (w4a4 / w4a4x2 are NVFP4's only)
+inline ggml_type cfg_t(int t) { return t == GGML_TYPE_Q4I ? GGML_TYPE_NVFP4 : (ggml_type) t; }
 }  // namespace
 #if defined(STRATA_KQ_DSO)
 namespace kq {
@@ -243,6 +246,9 @@ void run_nvfp4_w4a8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStrea
                     int n = 0);
 // mmq_q8_0_xp.cu: Q8_0 with the experts where they lie (w non-null)
 void run_q8_0_xp(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s, const void* const* w, int n);
+// mmq_q4i_w4a8.cu: Q4I experts on the NVFP4 W4A8 instance (gathered, or where they lie when w is non-null)
+void run_q4i_w4a8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s, const void* const* w = nullptr,
+                  int n = 0);
 // mmq_nvfp4_w4a4.cu (the one unit built for 12xa): FP4 x FP4 and its activation quantizer, if this card runs it
 bool w4a4_available();
 void run_nvfp4_w4a4(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s);
@@ -306,6 +312,8 @@ bool supported(int t) {
 #if !defined(GGML_USE_HIP)
         case GGML_TYPE_NVFP4:
             return nvfp4_mode() != Nvfp4Mode::FP16;
+        case GGML_TYPE_Q4I:   // always W4A8 (STRATA_PREFILL_NVFP4=fp16 does not apply: NVFP4's switch)
+            return true;
 #endif
         default:
             return false;
@@ -323,7 +331,7 @@ bool fits(int t, int64_t w_rows) {
         const size_t smpbo = info.devices[id].smpbo;
         bool any = false;
         for (int J = 8; J <= kMmqTileColsMax && !any; J += kMmqTileColsStep) {
-            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback, cc);
+            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config(cfg_t((int) t), J, fallback, cc);
             any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, cc) <= smpbo;
         }
         if (!any) {
@@ -433,7 +441,7 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
 #endif
     (void) yscale;
     (void) scatter;   // q8_1 rows: quantize_scatter (upstream's #1368) scatters them
-    quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
+    quantize_mmq_q8_1_cuda(x, ids, xq, cfg_t(t), cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
                            (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize");
 }
@@ -446,7 +454,7 @@ void quantize_scatter(const float* x, const int32_t* slot, const int32_t* src, v
         quantize(x, src, xq, t, cols, ld, tokens * k_used, stream);
         return;
     }
-    quantize_scatter_mmq_q8_1_cuda(x, slot, xq, (ggml_type) t, cols, ld, pad512(cols), tokens, tokens * k_used, k_used,
+    quantize_scatter_mmq_q8_1_cuda(x, slot, xq, cfg_t(t), cols, ld, pad512(cols), tokens, tokens * k_used, k_used,
                                    (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize_scatter");
 }
@@ -511,6 +519,8 @@ void Context::run(const Product& p, void* stream) {
 #if !defined(GGML_USE_HIP)
         if (t == GGML_TYPE_Q8_0) {
             run_q8_0_xp(ctx, a, s, p.w_ptrs, p.n);
+        } else if (t == GGML_TYPE_Q4I) {
+            run_q4i_w4a8(ctx, a, s, p.w_ptrs, p.n);
         } else if (x2_mode() && p.w_cols >= kX2MinK) {
             mmq_args ay = a;
             if (p.y_rows != nullptr) ay.ncols_y = p.y_count;   // the activation buffer's rows (the layout's stride)
@@ -575,6 +585,9 @@ void Context::run(const Product& p, void* stream) {
             } else if (fp4_activations(t)) run_nvfp4_w4a4(ctx, a, s);
             else run_nvfp4_w4a8(ctx, a, s);
             break;
+        case GGML_TYPE_Q4I:
+            run_q4i_w4a8(ctx, a, s);
+            break;
 #endif
         default:
             std::fprintf(stderr, "prefill mmq: type %d is not covered\n", (int) t);
@@ -610,7 +623,7 @@ size_t overread_bytes(int t, int64_t cols) {
     const ggml_cuda_device_info& info = ggml_cuda_info();
     for (int id = 0; id < info.device_count; ++id)
         for (int J = 8; J <= kMmqTileColsMax; J += kMmqTileColsStep) {
-            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, false, info.devices[id].cc);
+            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config(cfg_t((int) t), J, false, info.devices[id].cc);
             if (c.type != GGML_TYPE_COUNT) blocks = std::max<int64_t>(blocks, over(c.K_vram));
         }
     return (size_t) blocks * type_bytes((int) t);
@@ -627,9 +640,9 @@ bool whole_tiles(int t, int64_t w_rows, int n_experts) {
         const int cc = info.devices[id].cc, nsm = info.devices[id].nsm;
         const size_t smpbo = info.devices[id].smpbo;
         bool any = false, stream_k = false;
-        ggml_cuda_mmq_config c0 = ggml_cuda_mmq_get_config((ggml_type) t, 8, false, cc);
+        ggml_cuda_mmq_config c0 = ggml_cuda_mmq_get_config(cfg_t((int) t), 8, false, cc);
         for (int J = 8; J <= kMmqTileColsMax; J += kMmqTileColsStep) {
-            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, false, cc);
+            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config(cfg_t((int) t), J, false, cc);
             if (c.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(c, cc) > smpbo) continue;
             if (!any) c0 = c;
             any = true;
@@ -662,7 +675,7 @@ bool launch_splits_k(int t, int64_t w_rows, int64_t max_rows, int n_experts) {
     bool best_stream_k = false;
     int64_t ntiles_best = INT64_MAX;
     for (int J = 8; J <= 128 && ntiles_best > 1; J += 8) {
-        const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, false, cc);
+        const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config(cfg_t((int) t), J, false, cc);
         if (c.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(c, cc) > smpbo) continue;
         const int64_t ntx = (max_rows + c.J - 1) / c.J;
         if (ntx < ntiles_best) { ntiles_best = ntx; best_I = c.I; best_stream_k = c.stream_k; }
@@ -722,7 +735,7 @@ bool direct_ok(int t) {
     return false;
 #else
     // Q8_0, and NVFP4 in w4a4x2 or w4a8 (not w4a4: its unit has no pointer table)
-    if (t == GGML_TYPE_Q8_0) return true;
+    if (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4I) return true;
     return t == GGML_TYPE_NVFP4 && (x2_mode() || !fp4_activations(t));
 #endif
 }
@@ -737,7 +750,8 @@ bool token_rows_ok(int t, int64_t w_cols) {
 bool swiglu_quant_scaled_ok(int t) {
     // the q8_1 D4 rows quantize() writes for a down product's H (K 640): Q8_0, and NVFP4 unless w4a4 takes FP4 rows
     if (t == GGML_TYPE_NVFP4) return fp4_activations(t) ? x2_mode() : true;
-    return mmq_get_q8_1_ds_layout((ggml_type) t) == MMQ_Q8_1_DS_LAYOUT_D4;
+    if (t == GGML_TYPE_Q4I) return true;
+    return mmq_get_q8_1_ds_layout(cfg_t((int) t)) == MMQ_Q8_1_DS_LAYOUT_D4;
 }
 void swiglu_quant(const float* gu, void* hq, int64_t rows, const int32_t* bounds, int n, const float* const* tails,
                   int64_t row0, float* sd, void* stream) {
@@ -810,7 +824,7 @@ void fp4g_set_dm16(bool on) {
 bool swiglu_quant_ok(int t) {
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     // the q8_1 D4 rows quantize() writes for a down product's H (K 640)
-    return supported(t) && !fp4_activations(t) && mmq_get_q8_1_ds_layout((ggml_type) t) == MMQ_Q8_1_DS_LAYOUT_D4;
+    return supported(t) && !fp4_activations(t) && mmq_get_q8_1_ds_layout(cfg_t((int) t)) == MMQ_Q8_1_DS_LAYOUT_D4;
 #else
     (void) t;
     return false;   // HIP: not checked against the HIP build's quantizer; outside the SM60 build: not built

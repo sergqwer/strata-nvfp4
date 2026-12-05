@@ -35,6 +35,10 @@
 #include <random>
 #include <vector>
 
+// STRATA_TEST_TYPE=q4i runs the same checks on Q4I blobs (ggml type 99: NVFP4's block, levels c - 8, signed E4M3
+// scales; tools: a synthetic experts file), anything else NVFP4.
+static const ggml_type kT = [] { const char* v = std::getenv("STRATA_TEST_TYPE"); return v && std::string(v) == "q4i" ? GGML_TYPE_Q4I : GGML_TYPE_NVFP4; }();
+
 namespace mmq = strata::prefill::mmq;
 
 namespace {
@@ -49,9 +53,9 @@ float half_round(float v) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_s
 int product(const uint8_t* w_host, int64_t rows, int64_t cols, int T, const char* what, std::mt19937& rng,
             const std::vector<float>* given = nullptr, double* rel_out = nullptr, double* rel16_out = nullptr,
             std::vector<double>* ref_out = nullptr) {
-    const size_t wbytes = mmq::matrix_bytes(GGML_TYPE_NVFP4, rows, cols);
+    const size_t wbytes = mmq::matrix_bytes(kT, rows, cols);
     std::vector<float> wf((size_t) rows * cols);
-    ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(w_host, wf.data(), rows * cols);
+    ggml_get_type_traits(kT)->to_float(w_host, wf.data(), rows * cols);
     std::vector<float> x((size_t) T * cols);
     if (given) {
         x = *given;
@@ -89,12 +93,12 @@ int product(const uint8_t* w_host, int64_t rows, int64_t cols, int T, const char
     const int32_t bounds[2] = {0, T};
     ck(cudaMemcpy(dbounds, bounds, sizeof bounds, cudaMemcpyHostToDevice), "bounds");
     mmq::iota(dids, (int64_t) ids_rows, nullptr);
-    mmq::quantize(dx, nullptr, dq, GGML_TYPE_NVFP4, cols, cols, T, nullptr, dys);
+    mmq::quantize(dx, nullptr, dq, kT, cols, cols, T, nullptr, dys);
     mmq::Context ctx;
     mmq::Product p;
-    p.w = dw; p.type = GGML_TYPE_NVFP4; p.w_rows = rows; p.w_cols = cols; p.expert_bytes = wbytes; p.n = 1;
+    p.w = dw; p.type = kT; p.w_rows = rows; p.w_cols = cols; p.expert_bytes = wbytes; p.n = 1;
     p.xq = dq; p.bounds = dbounds; p.ids = dids; p.total_rows = T; p.max_rows = T; p.dst = dd; p.ld_dst = rows;
-    p.y_scale = mmq::fp4_activations(GGML_TYPE_NVFP4) ? dys : nullptr;
+    p.y_scale = mmq::fp4_activations(kT) ? dys : nullptr;
     ctx.run(p, nullptr);
     ck(cudaDeviceSynchronize(), "run");
     std::vector<float> got((size_t) T * rows);
@@ -151,7 +155,7 @@ int group(const char* path) {
     constexpr int64_t N = 2560, FF = 640;
     constexpr int E = 20;
     constexpr size_t STRIDE = 2764816;                                 // one layer-0 blob in experts.bin
-    const size_t gub = mmq::matrix_bytes(GGML_TYPE_NVFP4, 2 * FF, N), db = mmq::matrix_bytes(GGML_TYPE_NVFP4, N, FF);
+    const size_t gub = mmq::matrix_bytes(kT, 2 * FF, N), db = mmq::matrix_bytes(kT, N, FF);
     std::vector<uint8_t> all((size_t) E * STRIDE);
     std::ifstream f(path, std::ios::binary);
     if (!f.read((char*) all.data(), (std::streamsize) all.size())) { std::fprintf(stderr, "cannot read %s\n", path); return 2; }
@@ -195,20 +199,20 @@ int group(const char* path) {
     ck(cudaMemcpy(dbounds, bounds.data(), (E + 1) * 4, cudaMemcpyHostToDevice), "b");
     ck(cudaMemcpy(drel, relB.data(), 5 * 4, cudaMemcpyHostToDevice), "rel");
     mmq::iota(dids, (int64_t) ids_rows, nullptr);
-    const bool fp4 = mmq::fp4_activations(GGML_TYPE_NVFP4);
-    mmq::quantize(dx, nullptr, dxq, GGML_TYPE_NVFP4, N, N, T, nullptr, dys);
+    const bool fp4 = mmq::fp4_activations(kT);
+    mmq::quantize(dx, nullptr, dxq, kT, N, N, T, nullptr, dys);
     mmq::Context ctx;
     for (int grp = 0; grp < 2; ++grp) {
         mmq::Product p;
-        p.w = dG + (grp ? 16 * gub : 0); p.type = GGML_TYPE_NVFP4; p.w_rows = 2 * FF; p.w_cols = N; p.expert_bytes = gub;
+        p.w = dG + (grp ? 16 * gub : 0); p.type = kT; p.w_rows = 2 * FF; p.w_cols = N; p.expert_bytes = gub;
         p.n = grp ? 4 : 16; p.xq = dxq; p.bounds = dbounds + (grp ? 16 : 0); p.ids = dids; p.total_rows = T;
         p.max_rows = grp ? maxB : maxA; p.dst = dgu; p.ld_dst = 2 * FF; p.y_scale = fp4 ? dys : nullptr;
         ctx.run(p, nullptr);
     }
-    mmq::quantize(dh, nullptr, dhq, GGML_TYPE_NVFP4, FF, FF, nB, nullptr, dhs);
+    mmq::quantize(dh, nullptr, dhq, kT, FF, FF, nB, nullptr, dhs);
     {
         mmq::Product p;
-        p.w = dD + 16 * db; p.type = GGML_TYPE_NVFP4; p.w_rows = N; p.w_cols = FF; p.expert_bytes = db; p.n = 4;
+        p.w = dD + 16 * db; p.type = kT; p.w_rows = N; p.w_cols = FF; p.expert_bytes = db; p.n = 4;
         p.xq = dhq; p.bounds = drel; p.ids = dids; p.total_rows = nB; p.max_rows = maxB; p.dst = ddn; p.ld_dst = N;
         p.y_scale = fp4 ? dhs : nullptr;
         ctx.run(p, nullptr);
@@ -223,12 +227,12 @@ int group(const char* path) {
     Err ea, eb, ed;
     std::vector<float> wf((size_t) 2 * FF * N), wd((size_t) N * FF);
     for (int e = 0; e < E; ++e) {
-        ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(G.data() + e * gub, wf.data(), 2 * FF * N);
+        ggml_get_type_traits(kT)->to_float(G.data() + e * gub, wf.data(), 2 * FF * N);
         for (int t = bounds[e]; t < bounds[e + 1]; ++t)
             for (int64_t r = 0; r < 2 * FF; ++r)
                 (e < 16 ? ea : eb).add(gu[(size_t) t * 2 * FF + r], dot_ref(x.data() + (size_t) t * N, wf.data() + r * N, N));
         if (e >= 16) {
-            ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(D.data() + e * db, wd.data(), N * FF);
+            ggml_get_type_traits(kT)->to_float(D.data() + e * db, wd.data(), N * FF);
             for (int t = bounds[e]; t < bounds[e + 1]; ++t)
                 for (int64_t r = 0; r < N; ++r)
                     ed.add(dn[(size_t) (t - rB) * N + r], dot_ref(h.data() + (size_t) (t - rB) * FF, wd.data() + r * FF, FF));
@@ -246,7 +250,7 @@ int group(const char* path) {
 int layers(const char* path, int e) {
     constexpr int64_t N = 2560, FF = 640;
     constexpr size_t STRIDE = 2764816, LAYER = 512 * STRIDE;
-    const size_t gub = mmq::matrix_bytes(GGML_TYPE_NVFP4, 2 * FF, N), db = mmq::matrix_bytes(GGML_TYPE_NVFP4, N, FF);
+    const size_t gub = mmq::matrix_bytes(kT, 2 * FF, N), db = mmq::matrix_bytes(kT, N, FF);
     std::vector<uint8_t> blob(gub + db);
     std::ifstream f(path, std::ios::binary);
     std::mt19937 rng(3);
@@ -289,7 +293,7 @@ int real(const char* experts_bin, const char* dump, int layer) {
     for (int i = 0; i < 512; ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
     constexpr size_t STRIDE = 2764816, LAYER = 512 * STRIDE;
-    const size_t gub = mmq::matrix_bytes(GGML_TYPE_NVFP4, 2 * FF, N);
+    const size_t gub = mmq::matrix_bytes(kT, 2 * FF, N);
     std::ifstream f(experts_bin, std::ios::binary);
     std::vector<uint8_t> blob(STRIDE);
     std::mt19937 rng(1);
@@ -330,7 +334,7 @@ int real(const char* experts_bin, const char* dump, int layer) {
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: mmq_nvfp4_parity pack/experts.bin [rows ...]\n"); return 2; }
     constexpr int64_t N = 2560, FF = 640;
-    const size_t gu_bytes = mmq::matrix_bytes(GGML_TYPE_NVFP4, 2 * FF, N), d_bytes = mmq::matrix_bytes(GGML_TYPE_NVFP4, N, FF);
+    const size_t gu_bytes = mmq::matrix_bytes(kT, 2 * FF, N), d_bytes = mmq::matrix_bytes(kT, N, FF);
     std::vector<uint8_t> blob(gu_bytes + d_bytes);
     std::ifstream f(argv[1], std::ios::binary);
     if (!f.read((char*) blob.data(), (std::streamsize) blob.size())) { std::fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
@@ -338,7 +342,7 @@ int main(int argc, char** argv) {
     if (argc >= 5 && std::string(argv[2]) == "--real") return real(argv[1], argv[3], std::atoi(argv[4]));
     if (argc >= 3 && std::string(argv[2]) == "--layers") return layers(argv[1], argc >= 4 ? std::atoi(argv[3]) : 7);
     const char* mode = std::getenv("STRATA_PREFILL_NVFP4");
-    std::printf("mode %s, FP4 activations: %s\n", mode ? mode : "default", mmq::fp4_activations(GGML_TYPE_NVFP4) ? "yes" : "no");
+    std::printf("mode %s, FP4 activations: %s\n", mode ? mode : "default", mmq::fp4_activations(kT) ? "yes" : "no");
     std::vector<int> Ts;
     for (int i = 2; i < argc; ++i) Ts.push_back(std::atoi(argv[i]));
     if (Ts.empty()) Ts = {1, 7, 37, 128, 300};

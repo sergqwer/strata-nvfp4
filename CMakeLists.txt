@@ -650,9 +650,20 @@ if(STRATA_NATIVE_EXPERTS)
   endif()
   add_test(NAME nvfp4_cpu_parity COMMAND nvfp4_avx512_parity)   # random blocks; the AVX2 rows bit-equal to ggml's
   set_tests_properties(nvfp4_cpu_parity PROPERTIES TIMEOUT 120)
+  # Q4I (ggml type 99, Geode q4i): decoders, every CPU dot and the pool's expert rows against a double reference
+  add_executable(q4i_cpu_parity src/kernels/cpu/q4i_cpu_parity.cpp)
+  target_link_libraries(q4i_cpu_parity PRIVATE strata_kernels_cpu)
+  if(STRATA_ISA_FLOOR)
+    target_compile_definitions(q4i_cpu_parity PRIVATE STRATA_TEST_GGML_WITHOUT_AVX2=1)
+  endif()
+  add_test(NAME q4i_cpu_parity COMMAND q4i_cpu_parity)
+  set_tests_properties(q4i_cpu_parity PROPERTIES TIMEOUT 300)
   if(STRATA_ENABLE_CUDA)   # the NVFP4 decode kernels vs ggml's reference
     add_executable(nvfp4_expert_gpu_parity src/kernels/nvfp4_expert_gpu_parity.cpp)
     target_link_libraries(nvfp4_expert_gpu_parity PRIVATE strata_kernels ggml-base CUDA::cudart)
+    # Q4I dense GEMV (native_mmvq 99 with its per-row global) and the dequantizers against a double reference
+    add_executable(q4i_gpu_parity src/kernels/q4i_gpu_parity.cpp)
+    target_link_libraries(q4i_gpu_parity PRIVATE strata_kernels CUDA::cudart)
     # the decode experts' weight bandwidth on random blobs of a format pair, and an output hash (bit-for-bit checks)
     add_executable(nvfp4_decode_bench src/kernels/nvfp4_decode_bench.cpp)
     target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels CUDA::cudart)

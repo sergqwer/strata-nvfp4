@@ -45,6 +45,19 @@ struct Ue4m3Table {
 };
 inline const Ue4m3Table g_ue4m3_table;   // built before main (ggml's ggml_table_f32_ue4m3 is a plain global table too); nothing decodes a scale during static initialization
 inline float ue4m3_to_fp32(uint8_t x) { return g_ue4m3_table.v[x]; }
+/// Q4I's scale: signed E4M3FN, not halved (0x7F / 0xFF read as 0); the same table form.
+inline float e4m3s_formula(uint8_t x) {
+    const float m = (x & 0x7F) == 0x7F ? 0.0f : 2.0f * ue4m3_formula((uint8_t) (x & 0x7F));
+    return (x & 0x80) ? -m : m;
+}
+struct E4m3sTable {
+    float v[256];
+    E4m3sTable() {
+        for (int i = 0; i < 256; ++i) v[i] = e4m3s_formula((uint8_t) i);
+    }
+};
+inline const E4m3sTable g_e4m3s_table;
+inline float e4m3s_to_fp32(uint8_t x) { return g_e4m3s_table.v[x]; }
 /// ggml's e8m0 (MXFP4) decoder, halved as ggml does.
 inline float e8m0_to_fp32_half(uint8_t x) {
     const uint32_t bits = x < 2 ? (0x00200000u << x) : (uint32_t) (x - 1) << 23;
