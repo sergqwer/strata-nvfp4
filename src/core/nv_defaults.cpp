@@ -130,6 +130,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
                     // FP16 K/V, top-k 4293 -> 3040 ms, prompt 12066 -> 12598 tok/s, greedy answer identical
                     {"STRATA_TOPK_ACTIVE_ANY", "1"},
                     {"STRATA_TOPK_SAMPLE", "1"},
+                    // round 2: the next streamed QSA layer's K/V prefix staged on its own stream (the Flash-Next table's
+                    // pf-host switch): --kv int8 512K prompt 13072 -> 13616 tok/s ("kv stage" 1532 -> 0 ms), 64K unchanged
+                    {"STRATA_KV_PREFETCH", "1"},
                 };
                 return t;
             }
