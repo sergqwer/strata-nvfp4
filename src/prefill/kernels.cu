@@ -2626,13 +2626,13 @@ __global__ void __launch_bounds__(256) moe_combine_write_norm_rs_kernel(
     float* __restrict__ rs_out, uint16_t* __restrict__ xn16, uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img,
     const uint16_t* __restrict__ wi, float* __restrict__ injp) {
     __shared__ float sh[32];
-    __shared__ int64_t s_row[10];
-    __shared__ float s_w[10], s_sd[10];
+    __shared__ int64_t s_row[KU];
+    __shared__ float s_w[KU], s_sd[KU];
     const int64_t t = blockIdx.x;
-    if (threadIdx.x < 10) {
-        const int64_t r = slot[t * 10 + threadIdx.x];
+    if (threadIdx.x < KU) {
+        const int64_t r = slot[t * KU + threadIdx.x];
         s_row[threadIdx.x] = r;
-        s_w[threadIdx.x] = w[t * 10 + threadIdx.x];
+        s_w[threadIdx.x] = w[t * KU + threadIdx.x];
         s_sd[threadIdx.x] = row_sd ? row_sd[r] : 1.0f;
     }
     __syncthreads();
@@ -2644,7 +2644,7 @@ __global__ void __launch_bounds__(256) moe_combine_write_norm_rs_kernel(
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
         float s = 0.0f;
 #pragma unroll
-        for (int q = 0; q < 10; ++q) {
+        for (int q = 0; q < KU; ++q) {
             float v;
             if (s_sd[q] < 0.0f) v = __half2float(reinterpret_cast<const __half*>(Dm + s_row[q] * N)[d]);   // pf-hc: FP16 row
             else {
@@ -3239,8 +3239,8 @@ __global__ void dm_probe_kernel(const float* __restrict__ Dm, const int32_t* __r
     const int64_t t = blockIdx.x;
     float mx = 0.0f;
     unsigned int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-    for (int q = 0; q < 10; ++q) {
-        const int64_t r = slot[t * 10 + q];
+    for (int q = 0; q < KU; ++q) {
+        const int64_t r = slot[t * KU + q];
         const float s = row_sd ? row_sd[r] : 1.0f;
         for (int d = threadIdx.x; d < N; d += blockDim.x) {
             const float v = fabsf(Dm[r * N + d] * s);
