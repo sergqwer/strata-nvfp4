@@ -1964,6 +1964,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else {
                 if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 stamp(l, 2, grp);
+                static const bool conv_rows_on = [] {   // this fork: all slots' conv rows in one launch (STRATA_BATCH_CONV_ROWS=0: one per slot)
+                    const char* v = std::getenv("STRATA_BATCH_CONV_ROWS");
+                    return v == nullptr || v[0] != '0';
+                }();
+                if (batch_rec_ && conv_rows_on && te - tb <= 8) {
+                    strata::kernels::GdnConvRows cr;
+                    for (int t = tb; t < te;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        SessionState& sx = slot_ss(first);
+                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
+                                          (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        for (int u = first; u < t; ++u) {
+                            cr.hist[cr.n] = cx;
+                            cr.row0[cr.n] = first;
+                            cr.j[cr.n] = u - first;
+                            ++cr.n;
+                        }
+                    }
+                    strata::kernels::gdn_conv_l2_rows(cr, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows, cs);
+                } else
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -1990,6 +2011,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     join(0);
                     join(1);
                 } else {
+                static const bool ab_tok_on = [] {   // this fork: a batch window's tokens in their own grid rows (STRATA_BATCH_AB_TOK=0: off)
+                    const char* v = std::getenv("STRATA_BATCH_AB_TOK");
+                    return v == nullptr || v[0] != '0';
+                }();
+                if (!fuse_ab && !sidem && batch_rec_ && ab_tok_on && n >= 2)
+                gdn_ab_tok(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                           (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV, n, cs);
+                else
                 if (!fuse_ab && !sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
                 gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
@@ -2422,8 +2451,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
                                           scores_ + (size_t) tb * max_blocks_, cs);
+                    stamp(l, 11, grp);   // (STRATA_VERIFY_PROFILE: "scores+topk" = the scores here, "kv-resolve" = the top-k)
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows, max_blocks_, cap_,
                                    s, sel_ + (size_t) tb * cap_, cs);
+                    stamp(l, 12, grp);
                     qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                attn_ + tb * NH * HD, n_rows, cs);
@@ -5370,7 +5401,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+    const Clock::time_point tb0 = Clock::now();
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    const Clock::time_point tb1 = Clock::now();
+    ms_bstage += std::chrono::duration<double, std::milli>(tb1 - tb0).count();
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -5394,10 +5428,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
         cudaStreamSynchronize(copy_);
+        const Clock::time_point tb2 = Clock::now();
+        ms_bgpu += std::chrono::duration<double, std::milli>(tb2 - tb1).count();
         if (prof_on_) collect_profile();
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
         if (!sample_rows(S, err)) return false;
+        ms_bpost += ms_since(tb2);
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
         progress_at("decode");
