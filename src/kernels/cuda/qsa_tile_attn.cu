@@ -51,9 +51,13 @@ struct TSmemI8 {                // int8 KV: raw codes land, then become FP16 cod
     uint32_t cm[CB];            // the chunk's blocks' masks
     USmem u;
 };
-struct TSmemF16 {               // FP16 KV: two stages of K and V rows as stored
-    __half kh[2][CH][HD + 8];
-    __half vh[2][CH][HD + 8];
+#ifndef STRATA_QSA_TILE_STAGES
+#define STRATA_QSA_TILE_STAGES 1
+#endif
+constexpr int NST = STRATA_QSA_TILE_STAGES;   // FP16 KV stages: 1 (default: 38 KB, two blocks an SM, 64K prompt attn 864 -> 519 ms) or 2 (one block an SM, the next chunk lands while one computes)
+struct TSmemF16 {               // FP16 KV: NST stages of K and V rows as stored
+    __half kh[NST][CH][HD + 8];
+    __half vh[NST][CH][HD + 8];
     USmem u;
 };
 
@@ -312,7 +316,7 @@ __device__ __forceinline__ void chunk_math(const uint32_t (&qa)[16][4], float (&
 }
 
 template <bool I8>
-__global__ void __launch_bounds__(128, 1) tile_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(128, (I8 || NST == 2) ? 1 : 2) tile_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                            const int32_t* __restrict__ ids,
                                                            const int32_t* __restrict__ steps, int n_q, int n_kv,
                                                            int page_size, float scale_log2, float* __restrict__ attn,
@@ -443,13 +447,16 @@ __global__ void __launch_bounds__(128, 1) tile_attn_kernel(const float* __restri
                 if (c + 1 < nch) issue(c + 1, 0);
                 chunk_math<true>(qa, o, mr, lr, S.kh, &S.vt[0][0], S.ks, S.vs, S.cm, j0, j1, lane);
             } else {
-                if (c + 1 < nch) { issue(c + 1, (c + 1) & 1); cp_wait1(); } else cp_wait_all();
+                if constexpr (NST == 1) {
+                    if (c > 0) issue(c, 0);   // (chunk 0 was issued above)
+                    cp_wait_all();
+                } else if (c + 1 < nch) { issue(c + 1, (c + 1) & 1); cp_wait1(); } else cp_wait_all();
                 __syncthreads();
                 // (the union's masks of chunk c: blocks c * CB .. + 7, past U the issue zero-filled and the mask is read as 0)
                 uint32_t cm[CB];
 #pragma unroll
                 for (int k = 0; k < CB; ++k) cm[k] = c * CB + k < U ? u.umask[c * CB + k] : 0u;
-                chunk_math<false>(qa, o, mr, lr, S.kh[c & 1], &S.vh[c & 1][0][0], nullptr, nullptr, cm, j0, j1, lane);
+                chunk_math<false>(qa, o, mr, lr, S.kh[c % NST], &S.vh[c % NST][0][0], nullptr, nullptr, cm, j0, j1, lane);
                 __syncthreads();   // stage c & 1 is free for chunk c + 2
             }
         }
