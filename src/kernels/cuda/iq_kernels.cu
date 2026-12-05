@@ -2539,7 +2539,9 @@ __device__ __forceinline__ void row_dot_subw(const uint8_t* __restrict__ row, co
     }
 }
 
-// the group's entries GRP_NC at a time (n = 1..4), as the multi kernels: `xoff(c)` an entry's activation offset, `put(c, v)` its output
+// SUBW's entries per pass: 8 (a group has at most one entry per window token, kVerifyMaxT = 8: one pass over the weights)
+constexpr int SUBW_NC = 8;
+// the group's entries SUBW_NC at a time (n = 1..8), as the multi kernels: `xoff(c)` an entry's activation offset, `put(c, v)` its output
 template<int TY, int K, int LANES, class XOff, class Put>
 __device__ __forceinline__ void subw_entries(const uint8_t* __restrict__ wr, const block_q8_1* __restrict__ x, int n, int t, XOff xoff, Put put) {
     if (n == 1) {
@@ -2557,11 +2559,21 @@ __device__ __forceinline__ void subw_entries(const uint8_t* __restrict__ wr, con
         float v[3];
         row_dot_subw<TY, 3, K, LANES>(wr, x, o, t, v);
         if (t < 3) put(t, t == 0 ? v[0] : (t == 1 ? v[1] : v[2]));
-    } else {
+    } else if (n == 4 || SUBW_NC == 4) {
         const int o[4] = { xoff(0), xoff(1), xoff(2), xoff(3) };
         float v[4];
         row_dot_subw<TY, 4, K, LANES>(wr, x, o, t, v);
         if (t < 4) put(t, t == 0 ? v[0] : (t == 1 ? v[1] : (t == 2 ? v[2] : v[3])));
+    } else {   // 5..8 entries in one pass over the weights (offsets past n repeat the last entry; only c < n is written)
+        int o[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) o[c] = xoff(min(c, n - 1));
+        float v[8];
+        row_dot_subw<TY, 8, K, LANES>(wr, x, o, t, v);
+        float mine = v[0];
+#pragma unroll
+        for (int c = 1; c < 8; ++c) if (t == c) mine = v[c];
+        if (t < n) put(t, mine);
     }
 }
 
@@ -2583,8 +2595,8 @@ __global__ void __launch_bounds__(256) native_gu_subw_kernel(const unsigned long
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const float sc = L.tail_off ? ((const float*) (grp_ptr[g] + L.tail_off))[is_up ? 1 : 0] : 1.0f;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        for (int e = e0; e < e1; e += GRP_NC) {
-            subw_entries<TG, K, LANES>(wr, xq, min(GRP_NC, e1 - e), t, [&](int c) { return ent_tok[e + c] * xb; },
+        for (int e = e0; e < e1; e += SUBW_NC) {
+            subw_entries<TG, K, LANES>(wr, xq, min(SUBW_NC, e1 - e), t, [&](int c) { return ent_tok[e + c] * xb; },
                                        [&](int c, float v) { dst[(size_t) (e + c) * L.n_ff + r] = v * sc; });
         }
     }
@@ -2604,10 +2616,44 @@ __global__ void __launch_bounds__(256) native_down_subw_kernel(const unsigned lo
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const float sd = L.tail_off ? ((const float*) (grp_ptr[g] + L.tail_off))[2] : 1.0f;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        for (int e = e0; e < e1; e += GRP_NC) {
-            subw_entries<TD, K, LANES>(wr, hq, min(GRP_NC, e1 - e), t, [&](int c) { return (e + c) * hb; },
+        for (int e = e0; e < e1; e += SUBW_NC) {
+            subw_entries<TD, K, LANES>(wr, hq, min(SUBW_NC, e1 - e), t, [&](int c) { return (e + c) * hb; },
                                        [&](int c, float v) { out[(size_t) ent_dst[e + c] * L.n_embd + r] = v * sd; });
         }
+    }
+}
+
+// SUBW for a dense Q4I matrix (q4i_mmvq): rows of K calls on LANES lanes, ncols == NC columns, and the matrix's FP32
+// global applied as the sums are written (scale_rows_kernel's y *= scale, the same one multiply).  Bitwise
+// mmvq_multi_kernel + scale_rows_kernel.
+template<int NC, int K, int LANES>
+__global__ void __launch_bounds__(256) q4i_mmvq_subw_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const block_q8_1* __restrict__ x,
+                                                            float* __restrict__ y, int n_in, int n_out, const float* __restrict__ scale,
+                                                            int n_scale) {
+    const int t = threadIdx.x % LANES;
+    const int row0 = blockIdx.x * (256 / LANES) + threadIdx.x / LANES;
+    const bool valid = row0 < n_out;
+    const int row = valid ? row0 : n_out - 1;   // (whole warps shuffle: a row past the end computes the last row, unwritten)
+    const int xb = n_in / 32;
+    int off[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) off[c] = c * xb;
+    float v[NC];
+    row_dot_subw<99, NC, K, LANES>(w + (size_t) row * row_bytes, x, off, t, v);
+    const float sc = scale == nullptr ? 1.0f : scale[n_scale == 1 ? 0 : row];
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (valid && t == c) y[(size_t) c * n_out + row] = scale == nullptr ? v[c] : v[c] * sc;
+}
+
+template<int K, int LANES>
+void q4i_subw_launch(const uint8_t* w, size_t rb, const block_q8_1* x, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale,
+                     cudaStream_t s) {
+    const dim3 grid((unsigned) ((n_out + 256 / LANES - 1) / (256 / LANES)));
+    switch (ncols) {
+#define STRATA_Q4IS(N) case N: q4i_mmvq_subw_kernel<N, K, LANES><<<grid, 256, 0, s>>>(w, rb, x, y, n_in, n_out, scale, n_scale); break;
+        STRATA_Q4IS(1) STRATA_Q4IS(2) STRATA_Q4IS(3) STRATA_Q4IS(4) STRATA_Q4IS(5) STRATA_Q4IS(6) STRATA_Q4IS(7) STRATA_Q4IS(8)
+#undef STRATA_Q4IS
     }
 }
 
@@ -5559,6 +5605,27 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
         default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
     }
     check("iq_mmvq");
+}
+
+bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4I_SUBW"); return !(v && v[0] == '0'); }();
+    if (!on || g_old_kernels || ncols < 1 || ncols > 8 || n_out <= 0) return false;
+    if (std::getenv("STRATA_Q4I_DENSE_SUBW") && std::getenv("STRATA_Q4I_DENSE_SUBW")[0] == '0') return false;
+    const size_t rb = iq_row_bytes(99, n_in);
+    const auto* W = (const uint8_t*) w;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    cudaStream_t s = (cudaStream_t) stream;
+    const int K = (n_in / Fmt<99>::qk) * Fmt<99>::ipb;
+    if (n_in % Fmt<99>::qk != 0) return false;
+    switch (K) {
+        case 16: q4i_subw_launch<16, 8>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;    // n_in 512
+        case 32: q4i_subw_launch<32, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;   // 1024
+        case 64: q4i_subw_launch<64, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;   // 2048
+        case 128: q4i_subw_launch<128, 32>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;  // 4096
+        default: return false;
+    }
+    check("iq_q4i_mmvq_subw");
+    return true;
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
