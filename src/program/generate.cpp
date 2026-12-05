@@ -580,6 +580,12 @@ bool slot_ckpt_move_env() {
     }();
     return on;
 }
+// bat2: --batch-mtp's serial windows draft every slot's proposal as an asynchronous chain at once (STRATA_BATCH_MTP_CHAIN=0: one
+// draft() after another, as before)
+bool batch_mtp_chain_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_BATCH_MTP_CHAIN"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
 // STRATA_SLOT_COPY_BATCHSYNC=1 (read once; off by default): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
 // its copies on each device's private copy stream and synchronizes every device once at the end, instead of waiting
 // for each of its ~116 copies.  A streamed K/V state's residency refresh waits for its copies through an event.  The
@@ -8917,7 +8923,7 @@ int main(int argc, char** argv) {
                 auto d = std::make_unique<strata::core::MtpDrafter>();
                 // STRATA_PIPED_MTP: the slot's proposal is drafted as an asynchronous chain (chain_launch), so the
                 // pipeline goes on while it runs: the chain graphs carry the forcing kernel (a no-op here)
-                if (piped_mtp) d->set_force_capture(true);
+                if (piped_mtp || batch_mtp_chain_env()) d->set_force_capture(true);   // (bat2: the serial windows' chains too)
                 // (mtp_first: the solo drafter is on the first stage's card, so slot b's is carved from its first-stage session)
                 strata::core::SessionState& slot_s = mtp_first ? *bslot_ss[0][(size_t) b] : *bslot_ss.back()[(size_t) b];
                 if (!d->load(o.mtp, draft_geometry, slot_s, o.spec, err, o.mtp_window, &mtp)) {
@@ -14087,7 +14093,7 @@ int main(int argc, char** argv) {
                 slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
                 if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 &mtp) ||
-                    (piped_mtp && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
+                    ((piped_mtp || batch_mtp_chain_env()) && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP / bat2: the chain graphs
                     std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
@@ -18192,6 +18198,7 @@ int main(int argc, char** argv) {
                 bt_accepted += keep[active[a]] - 1;
             }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
+            std::vector<int> mtp_launched;   // bat2: slots whose MTP proposal chain is queued
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -18270,16 +18277,23 @@ int main(int argc, char** argv) {
                     // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                    // bat2 (STRATA_BATCH_MTP_CHAIN, default on): the proposal as an asynchronous chain (the piped path's
+                    // chain_launch), every slot's on its own drafter stream at once, collected after the loop - before,
+                    // each slot's draft() waited for its own chain (4 slots at 60K: 1.0 ms of a 9.5 ms window)
+                    const bool chain = batch_mtp_chain_env() && !piped_mtp;
                     if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
                                         ver.final_R_all() + (size_t) first[t] * stride,
                                         (size_t) nrow[t] * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                         slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                        !slot_mtp[(size_t) b]->draft(nrow[t], outb + first[t], pos[first[t]], keep[b] - 1,
-                                                    sl.draft.data(), err)) {
-                        std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                        (chain ? !slot_mtp[(size_t) b]->chain_launch(nrow[t], outb + first[t], pos[first[t]], keep[b] - 1,
+                                                                     nullptr, 0, 1, 0, err)
+                               : !slot_mtp[(size_t) b]->draft(nrow[t], outb + first[t], pos[first[t]], keep[b] - 1,
+                                                              sl.draft.data(), err))) {
+                        std::printf("ERR batch MTP slot %d: %s\n", b, err.empty() ? "the proposal's chain did not start" : err.c_str());
                         return false;
                     }
-                    sl.draft_ready = true;
+                    if (chain) mtp_launched.push_back(b);
+                    else sl.draft_ready = true;
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
@@ -18295,6 +18309,18 @@ int main(int argc, char** argv) {
                 sl.draft_ready = true;
             }
 #endif
+            for (const int b : mtp_launched) {   // bat2: the slots' proposal chains, launched together above
+                const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                int r;
+                while ((r = slot_mtp[(size_t) b]->chain_poll(err)) == 0) {}
+                if (r < 0) {
+                    std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                    return false;
+                }
+                BSlot& sl = bs[(size_t) b];
+                sl.draft[0] = slot_mtp[(size_t) b]->chain_tok()[0];
+                sl.draft_ready = true;
+            }
             std::fflush(stdout);
             bt_emit += msd(w2, Clock::now());
             if (adapt_run.th.joinable()) {
