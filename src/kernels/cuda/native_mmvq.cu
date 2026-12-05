@@ -3883,6 +3883,11 @@ void q4i_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n
         strata::kernels::dense_tc(99, weights, x_q8_1, y, n_in, n_out, ncols, stream);
     else
 #endif
+    {   // SUBW: sub-warp rows and the global in one launch (bitwise the two below)
+        int n = 0;
+        const float* sc = native_q4i_scale(weights, &n);
+        if (sc != nullptr && (n == 1 || n == n_out) && strata::kernels::iq_q4i_mmvq_subw(weights, x_q8_1, y, n_in, n_out, ncols, sc, n, stream)) return;
+    }
     iq_mmvq(99, weights, x_q8_1, y, n_in, n_out, ncols, stream);
     int n = 0;
     const float* sc = native_q4i_scale(weights, &n);

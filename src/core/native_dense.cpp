@@ -1,4 +1,5 @@
 #include "strata/core/native_dense.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"
@@ -78,7 +79,10 @@ bool hc_q8_env() {
                                       "decode faster, answers differ slightly); STRATA_HC_Q8=0 keeps the bf16 read\n");
         return g12;
 #else
-        return false;
+        // a shape engine (q4_lite: Qwen4-35B-A3B) on CUDA: on by default - hc8 runs its low rank 256 (the owner's Geode v3 pack
+        // ships these matrices in 8 bits too: KL vs BF16 0.0782 against 0.0800 with bf16 hc); RTX 5090 serve decode +3.7%.
+        // Flash-Next keeps its sm_120 table's switch.  STRATA_HC_Q8=0 keeps the bf16 read.
+        return std::strcmp(strata::core::kGeometryName, "flash_next") != 0;
 #endif
     }();
     return on;

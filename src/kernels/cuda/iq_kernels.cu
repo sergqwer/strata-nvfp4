@@ -2491,6 +2491,172 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     }
 }
 
+// ---------------------------------------------------------------- SUBW: Q4I experts at Qwen4-35B-A3B's shape
+// (n_embd 2048, n_ff 512: gate/up rows of 64 calls, down rows of 16).  native_gu_multi_kernel / native_down_multi_kernel
+// run these rows on a whole warp (one or two calls a lane; for down half the lanes idle).  Here a row takes LANES lanes
+// (gate/up 16: 16 rows a block; down 8: 32 rows a block).  Lane t keeps the partial sums of the warp lanes
+// t, t + LANES, ... (each the same calls in the same order), folds them with the warp butterfly's first steps
+// (xor 16 .. xor LANES) inside the lane, then shuffles the rest: bitwise row_dot_multi's sums (q4i_subw_on, below).
+template<int TY, int NC, int K, int LANES>
+__device__ __forceinline__ void row_dot_subw(const uint8_t* __restrict__ row, const block_q8_1* __restrict__ x, const int (&off)[NC], int t,
+                                             float (&s)[NC]) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    constexpr int R = 32 / LANES;
+    float p[NC][R];
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+#pragma unroll
+        for (int i = 0; i < R; ++i) p[c][i] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < (K + 31) / 32; ++j)
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (i * LANES + 32 * j >= K) continue;   // (compile time: K a multiple of LANES)
+            const int k = t + i * LANES + 32 * j;
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const typename S::W w = S::template load<false>(row, kbx, iqs, nullptr);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) p[c][i] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+        }
+#pragma unroll
+    for (int m = R / 2; m >= 1; m >>= 1)
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+            if ((i & m) == 0)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const float v = p[c][i] + p[c][i + m];
+                    p[c][i] = v;
+                    p[c][i + m] = v;
+                }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float v = p[c][0];
+#pragma unroll
+        for (int o = LANES / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        s[c] = v;
+    }
+}
+
+// SUBW's entries per pass: 8 (a group has at most one entry per window token, kVerifyMaxT = 8: one pass over the weights)
+constexpr int SUBW_NC = 8;
+// the group's entries SUBW_NC at a time (n = 1..8), as the multi kernels: `xoff(c)` an entry's activation offset, `put(c, v)` its output
+template<int TY, int K, int LANES, class XOff, class Put>
+__device__ __forceinline__ void subw_entries(const uint8_t* __restrict__ wr, const block_q8_1* __restrict__ x, int n, int t, XOff xoff, Put put) {
+    if (n == 1) {
+        const int o[1] = { xoff(0) };
+        float v[1];
+        row_dot_subw<TY, 1, K, LANES>(wr, x, o, t, v);
+        if (t == 0) put(0, v[0]);
+    } else if (n == 2) {
+        const int o[2] = { xoff(0), xoff(1) };
+        float v[2];
+        row_dot_subw<TY, 2, K, LANES>(wr, x, o, t, v);
+        if (t < 2) put(t, t == 0 ? v[0] : v[1]);
+    } else if (n == 3) {
+        const int o[3] = { xoff(0), xoff(1), xoff(2) };
+        float v[3];
+        row_dot_subw<TY, 3, K, LANES>(wr, x, o, t, v);
+        if (t < 3) put(t, t == 0 ? v[0] : (t == 1 ? v[1] : v[2]));
+    } else if (n == 4 || SUBW_NC == 4) {
+        const int o[4] = { xoff(0), xoff(1), xoff(2), xoff(3) };
+        float v[4];
+        row_dot_subw<TY, 4, K, LANES>(wr, x, o, t, v);
+        if (t < 4) put(t, t == 0 ? v[0] : (t == 1 ? v[1] : (t == 2 ? v[2] : v[3])));
+    } else {   // 5..8 entries in one pass over the weights (offsets past n repeat the last entry; only c < n is written)
+        int o[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) o[c] = xoff(min(c, n - 1));
+        float v[8];
+        row_dot_subw<TY, 8, K, LANES>(wr, x, o, t, v);
+        float mine = v[0];
+#pragma unroll
+        for (int c = 1; c < 8; ++c) if (t == c) mine = v[c];
+        if (t < n) put(t, mine);
+    }
+}
+
+template<int TG, int K, int LANES>
+__global__ void __launch_bounds__(256) native_gu_subw_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                             const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                                                             const block_q8_1* __restrict__ xq, NativeExpertLayout L, float* __restrict__ gate,
+                                                             float* __restrict__ up) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    const int t = threadIdx.x % LANES;
+    const int row = blockIdx.x * (256 / LANES) + threadIdx.x / LANES;   // 0 .. 2*n_ff (the launch covers it exactly)
+    const bool is_up = row >= L.n_ff;
+    const int r = is_up ? row - (int) L.n_ff : row;
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+    float* dst = is_up ? up : gate;
+    const int xb = (int) (L.n_embd / 32);
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const float sc = L.tail_off ? ((const float*) (grp_ptr[g] + L.tail_off))[is_up ? 1 : 0] : 1.0f;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += SUBW_NC) {
+            subw_entries<TG, K, LANES>(wr, xq, min(SUBW_NC, e1 - e), t, [&](int c) { return ent_tok[e + c] * xb; },
+                                       [&](int c, float v) { dst[(size_t) (e + c) * L.n_ff + r] = v * sc; });
+        }
+    }
+}
+
+template<int TD, int K, int LANES>
+__global__ void __launch_bounds__(256) native_down_subw_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    const int t = threadIdx.x % LANES;
+    const int r = blockIdx.x * (256 / LANES) + threadIdx.x / LANES;     // 0 .. n_embd (exactly)
+    const size_t w_off = L.down_off + (size_t) r * L.d_row;
+    const int hb = (int) (L.n_ff / 32);
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const float sd = L.tail_off ? ((const float*) (grp_ptr[g] + L.tail_off))[2] : 1.0f;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += SUBW_NC) {
+            subw_entries<TD, K, LANES>(wr, hq, min(SUBW_NC, e1 - e), t, [&](int c) { return (e + c) * hb; },
+                                       [&](int c, float v) { out[(size_t) ent_dst[e + c] * L.n_embd + r] = v * sd; });
+        }
+    }
+}
+
+// SUBW for a dense Q4I matrix (q4i_mmvq): rows of K calls on LANES lanes, ncols == NC columns, and the matrix's FP32
+// global applied as the sums are written (scale_rows_kernel's y *= scale, the same one multiply).  Bitwise
+// mmvq_multi_kernel + scale_rows_kernel.
+template<int NC, int K, int LANES>
+__global__ void __launch_bounds__(256) q4i_mmvq_subw_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const block_q8_1* __restrict__ x,
+                                                            float* __restrict__ y, int n_in, int n_out, const float* __restrict__ scale,
+                                                            int n_scale) {
+    const int t = threadIdx.x % LANES;
+    const int row0 = blockIdx.x * (256 / LANES) + threadIdx.x / LANES;
+    const bool valid = row0 < n_out;
+    const int row = valid ? row0 : n_out - 1;   // (whole warps shuffle: a row past the end computes the last row, unwritten)
+    const int xb = n_in / 32;
+    int off[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) off[c] = c * xb;
+    float v[NC];
+    row_dot_subw<99, NC, K, LANES>(w + (size_t) row * row_bytes, x, off, t, v);
+    const float sc = scale == nullptr ? 1.0f : scale[n_scale == 1 ? 0 : row];
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (valid && t == c) y[(size_t) c * n_out + row] = scale == nullptr ? v[c] : v[c] * sc;
+}
+
+template<int K, int LANES>
+void q4i_subw_launch(const uint8_t* w, size_t rb, const block_q8_1* x, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale,
+                     cudaStream_t s) {
+    const dim3 grid((unsigned) ((n_out + 256 / LANES - 1) / (256 / LANES)));
+    switch (ncols) {
+#define STRATA_Q4IS(N) case N: q4i_mmvq_subw_kernel<N, K, LANES><<<grid, 256, 0, s>>>(w, rb, x, y, n_in, n_out, scale, n_scale); break;
+        STRATA_Q4IS(1) STRATA_Q4IS(2) STRATA_Q4IS(3) STRATA_Q4IS(4) STRATA_Q4IS(5) STRATA_Q4IS(6) STRATA_Q4IS(7) STRATA_Q4IS(8)
+#undef STRATA_Q4IS
+    }
+}
+
 // ---------------------------------------------------------------- EXPDEC (STRATA_EXPDEC=1): the group's activations
 // in shared memory, R rows per lane
 //
@@ -5441,6 +5607,27 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     check("iq_mmvq");
 }
 
+bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4I_SUBW"); return !(v && v[0] == '0'); }();
+    if (!on || g_old_kernels || ncols < 1 || ncols > 8 || n_out <= 0) return false;
+    if (std::getenv("STRATA_Q4I_DENSE_SUBW") && std::getenv("STRATA_Q4I_DENSE_SUBW")[0] == '0') return false;
+    const size_t rb = iq_row_bytes(99, n_in);
+    const auto* W = (const uint8_t*) w;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    cudaStream_t s = (cudaStream_t) stream;
+    const int K = (n_in / Fmt<99>::qk) * Fmt<99>::ipb;
+    if (n_in % Fmt<99>::qk != 0) return false;
+    switch (K) {
+        case 16: q4i_subw_launch<16, 8>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;    // n_in 512
+        case 32: q4i_subw_launch<32, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;   // 1024
+        case 64: q4i_subw_launch<64, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;   // 2048
+        case 128: q4i_subw_launch<128, 32>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;  // 4096
+        default: return false;
+    }
+    check("iq_q4i_mmvq_subw");
+    return true;
+}
+
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
@@ -6285,7 +6472,10 @@ int sm75_down_em(int em0, int64_t cap_groups) {
 int sm75_down_em(int em0, int64_t) { return em0; }
 #endif
 
+int g_q4i_subw = -1;   // SUBW: -1 = STRATA_Q4I_SUBW (default on), 0 / 1 = the bench's choice (native_expert_set_mode: mode >= 100)
 void native_expert_set_mode(int mode, int phase) {
+    g_q4i_subw = mode >= 100 ? 1 : (mode == -1 ? -1 : 0);
+    if (mode >= 100) mode -= 100;
 #if STRATA_EXP_LAYOUTS
     g_exp_mode = mode;
 #else
@@ -6583,6 +6773,28 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     const bool v1 = g_grouped_v1;
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
+    // SUBW (above native_expert_grouped's other paths for these rows): Q4I gate/up and down at n_embd 2048 / n_ff 512 on
+    // 16 / 8 lanes a row, bitwise the multi kernels' outputs; STRATA_Q4I_SUBW=0 turns it off
+    static const bool subw_env = [] { const char* v = std::getenv("STRATA_Q4I_SUBW"); return !(v && v[0] == '0'); }();
+    const bool subw = g_q4i_subw >= 0 ? g_q4i_subw == 1 : subw_env;
+    if (subw && !v1 && !g_old_kernels && !nib_layout(L) && L.had_block == 0 && L.gu_type == 99 && L.d_type == 99 && L.n_embd == 2048 &&
+        L.n_ff == 512) {
+        static_assert((2048 / Fmt<99>::qk) * Fmt<99>::ipb == 64 && (512 / Fmt<99>::qk) * Fmt<99>::ipb == 16, "Q4I rows of 64 / 16 calls");
+        if (g_exp_phase != 2) {
+            native_gu_subw_kernel<99, 64, 16><<<dim3((unsigned) (2 * L.n_ff / 16), (unsigned) gy), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                                                            X, L, gate, up);
+            check("native_expert_grouped/gu subw");
+            if (g_exp_phase == 3) return;
+            const long long nh = (long long) cap_entries * L.n_ff;
+            swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff, hq);
+            check("native_expert_grouped/swiglu");
+        }
+        if (g_exp_phase == 1) return;
+        native_down_subw_kernel<99, 16, 8><<<dim3((unsigned) (L.n_embd / 32), (unsigned) gy), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq,
+                                                                                                         L, out);
+        check("native_expert_grouped/down subw");
+        return;
+    }
     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type) &&
                          gu_qk(L.gu_type) != 128 && L.gu_type != 12 && L.gu_type != 13) ? 16 : GU_ROWS;   // qk 128 (APR trellis): no sub-16 rows, see launch_gu
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
