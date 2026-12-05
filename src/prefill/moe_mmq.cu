@@ -128,8 +128,9 @@ struct TailPtrs {
 };
 __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restrict__ gu, block_q8_1_mmq* __restrict__ y,
                                                            int64_t rows, const int32_t* __restrict__ bounds, int n,
-                                                           const TailPtrs tp, int64_t row0, float* __restrict__ sd) {
-    constexpr int64_t n_ff = 640, ne0 = 1024;   // the padded row: pad512(640)
+                                                           const TailPtrs tp, int64_t row0, float* __restrict__ sd,
+                                                           const int64_t n_ff) {
+    const int64_t ne0 = (n_ff + 511) / 512 * 512;   // the padded row: pad512(n_ff) (Flash-Next 640 -> 1024, Qwen4 512 -> 512)
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) return;
     const int64_t r = blockIdx.x, ra = row0 + r;
@@ -753,14 +754,16 @@ bool swiglu_quant_scaled_ok(int t) {
     if (t == GGML_TYPE_Q4I) return true;
     return mmq_get_q8_1_ds_layout(cfg_t((int) t)) == MMQ_Q8_1_DS_LAYOUT_D4;
 }
+bool swiglu_quant_nff_ok(int64_t n_ff) { return n_ff > 0 && n_ff % 32 == 0 && n_ff <= 2048; }
 void swiglu_quant(const float* gu, void* hq, int64_t rows, const int32_t* bounds, int n, const float* const* tails,
-                  int64_t row0, float* sd, void* stream) {
+                  int64_t row0, float* sd, void* stream, int64_t n_ff) {
     if (rows <= 0 || n <= 0) return;
+    if (!swiglu_quant_nff_ok(n_ff)) { std::fprintf(stderr, "prefill mmq: swiglu_quant at n_ff %lld\n", (long long) n_ff); std::exit(1); }
     if (n > kGatherGroupMax) { std::fprintf(stderr, "prefill mmq: swiglu_quant over %d experts\n", n); std::exit(1); }
     TailPtrs tp{};
     for (int q = 0; q < n; ++q) tp.p[q] = tails[q];
-    swiglu_quant_kernel<<<dim3((unsigned) rows, 2), 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, bounds,
-                                                                                      n, tp, row0, sd);
+    swiglu_quant_kernel<<<dim3((unsigned) rows, (unsigned) (pad512(n_ff) / 512)), 128, 0, (cudaStream_t) stream>>>(
+        gu, (block_q8_1_mmq*) hq, rows, bounds, n, tp, row0, sd, n_ff);
     ck(cudaGetLastError(), "swiglu_quant");
 }
 

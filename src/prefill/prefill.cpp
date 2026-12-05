@@ -5942,7 +5942,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // (not with --peer-device: set_peer can decline a pack and leave m.pp null, the peer's slots and
                     // buffers sized for the gathered groups all the same)
                     const bool in_place_l = in_place_env() && group_gather_l && lay.fmt[(size_t) l].tail_off &&
-                                            swiglu_quant_on() && mmq::swiglu_quant_scaled_ok(mmq_dt) &&
+                                            swiglu_quant_on() && mmq::swiglu_quant_scaled_ok(mmq_dt) && mmq::swiglu_quant_nff_ok(kFF) &&
                                             mmq::direct_ok(mmq_gt) && mmq::direct_ok(mmq_dt) &&
                                             !core::peer_portable() && !(m.pp && m.pp->peer) &&
                                             !(m.cache && mmq_plan().direct[(size_t) l]);   // not with STRATA_MMQ_DIRECT's tables
@@ -7376,7 +7376,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
                                 const bool scaled = lay.native && lay.fmt[(size_t) l].tail_off;
                                 // NVFP4 tails: swiglu, H's q8_1 rows and the rows' s_down in one pass (the same bytes)
-                                const bool sq = kFF == 640 && scaled && swiglu_quant_on() && mmq::swiglu_quant_scaled_ok(mmq_dt);
+                                const bool sq = mmq::swiglu_quant_nff_ok(kFF) && scaled && swiglu_quant_on() && mmq::swiglu_quant_scaled_ok(mmq_dt);
                                 // each expert's gate/up, down and tail: in place, or its group slots (a group not in
                                 // place, and the experts [0, gg.first) a flush gathered)
                                 const void* gu_at[MMQ_GROUP];
@@ -7409,7 +7409,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     // strata-nvfp4: the default path's forms per range - experts read in place (w_ptrs), the token rows
                                     // (y_rows), SwiGLU + q8_1 + s_down in one pass (sq) - and the in-place ring slots released after the
                                     // last range; before, the range path read never-gathered group buffers and per-row Xq (a crash)
-                                    const bool sq_g = kFF == 640 && lay.native && lay.fmt[(size_t) l].tail_off && swiglu_quant_on() && mmq::swiglu_quant_scaled_ok(mmq_dt);
+                                    const bool sq_g = mmq::swiglu_quant_nff_ok(kFF) && lay.native && lay.fmt[(size_t) l].tail_off && swiglu_quant_on() && mmq::swiglu_quant_scaled_ok(mmq_dt);
                                     const MoeRange whole{(int32_t) j0, (int32_t) (j + 1), (int32_t) (n + 1 + g * (MMQ_GROUP + 1))};
                                     const int32_t s0 = m.sub_first[g];
                                     const size_t ns = s0 < 0 ? 1 : (size_t) [&] { size_t c = 0; while (s0 + c < m.sub.size() && (size_t) m.sub[s0 + c].a < j + 1) ++c; return c; }();
@@ -7450,7 +7450,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         if (tok_rows_l) { gu.y_rows = m.src_dev; gu.y_count = T; }
                                         m.mmq_ctx->run(gu, m.cs);
                                         if (sq_g)
-                                            mmq::swiglu_quant(m.GU, m.Hq, nra, m.bounds_dev + rg.a, nx, tail_at + eo, ra, m.row_sd + ra, m.cs);
+                                            mmq::swiglu_quant(m.GU, m.Hq, nra, m.bounds_dev + rg.a, nx, tail_at + eo, ra, m.row_sd + ra, m.cs, kFF);
                                         else if (lay.native && lay.fmt[(size_t) l].tail_off)
                                             mmq::swiglu_scaled(m.GU, m.H, nra, kFF, m.bounds_dev + rg.a, nx, tail_at[eo], ra, m.cs);
                                         else
@@ -7536,7 +7536,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 m.mmq_ctx->run(gu, m.cs);
                                 if (sq)
                                     mmq::swiglu_quant(m.GU + r0 * kFF2, m.Hq, nr, m.bounds_dev + j0, ngx, tail_at, r0,
-                                                      m.row_sd + r0, m.cs);
+                                                      m.row_sd + r0, m.cs, kFF);
                                 else if (scaled)   // gate/up scales applied as read
                                     mmq::swiglu_scaled(m.GU + r0 * kFF2, m.H + r0 * kFF, nr, kFF, m.bounds_dev + j0, ngx,
                                                        m.grp_tail, r0, m.cs);
