@@ -125,6 +125,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
                     // 16K chunk, x2 interleaved: select 318 -> 198 ms, GDN in-proj 504 -> 392, prompt 16338 -> 17718 tok/s
                     {"STRATA_QSA_I8", "1"},
                     {"STRATA_DENSE_F16C", "1"},
+                    // round 2: the prompt path's top-k bounded by the call's active blocks on this card too, and past ~115K
+                    // cells the sampled bound + one read of the scores (block_topk_sample_kernel; the same ids): 512K prompt,
+                    // FP16 K/V, top-k 4293 -> 3040 ms, prompt 12066 -> 12598 tok/s, greedy answer identical
+                    {"STRATA_TOPK_ACTIVE_ANY", "1"},
+                    {"STRATA_TOPK_SAMPLE", "1"},
                 };
                 return t;
             }

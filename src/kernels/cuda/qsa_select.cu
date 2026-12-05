@@ -515,7 +515,8 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
 // the same order (relu(h0) + relu(h1) + relu(h2) + relu(h3)).  The keys are split once per layer and chunk
 // (qsa_i8_keys), the queries once per call; blocks < n_bid only, the tail block n_bid is block_scores_tail_kernel's.
 #if !defined(__HIPCC__)
-constexpr int I8_QT = 16;                 // queries per CTA (4 per warp: 16 A rows = 4 heads x 4 queries)
+constexpr int I8_QT = 16;                 // the smallest query tile (4 per warp: 16 A rows = 4 heads x 4 queries); the grid's
+                                          // rows bound uses it.  STRATA_QSA_I8_QT: 16, 32 (default since round 2), 64 per CTA
 constexpr int I8_NB = 64;                 // blocks per CTA
 constexpr int I8_KS = IDX_DIM + 16;       // key row stride in bytes (shared memory)
 constexpr float I8_FULL = 127.0f * 65536.0f;
@@ -572,24 +573,25 @@ __device__ __forceinline__ void mma_i8(int* c, const uint32_t* a, const uint32_t
 
 // CTA: 16 queries x 64 blocks; warp w: queries q0 + 4w .. + 3, A row r = head (r >> 2) of query (r & 3).
 // qp / kp: the byte planes (plane strides qps / kps), sq [nq_cap * 4], sk [blocks].
-__global__ void __launch_bounds__(128) block_scores_i8_kernel(const int8_t* __restrict__ qp, int64_t qps,
+template <int QT>
+__global__ void __launch_bounds__(QT * 8) block_scores_i8_kernel(const int8_t* __restrict__ qp, int64_t qps,
                                                               const float* __restrict__ sq,
                                                               const int8_t* __restrict__ kp, int64_t kps,
                                                               const float* __restrict__ sk,
                                                               const int32_t* __restrict__ steps, int64_t nq,
                                                               int64_t max_blocks, float* __restrict__ out) {
     __shared__ __align__(16) int8_t sK[3][I8_NB][I8_KS];
-    __shared__ int s_nbid[I8_QT];
+    __shared__ int s_nbid[QT];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, tig = lane & 3;
-    const int64_t q0 = (int64_t) blockIdx.y * I8_QT;
+    const int64_t q0 = (int64_t) blockIdx.y * QT;
     const int64_t b0 = (int64_t) blockIdx.x * I8_NB;
-    if (t < I8_QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+    if (t < QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
     __syncthreads();
     int hi_nbid = 0;
 #pragma unroll
-    for (int i = 0; i < I8_QT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
+    for (int i = 0; i < QT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
     if (b0 >= hi_nbid) return;                       // uniform over the CTA
-    for (int i = t; i < 3 * I8_NB * IDX_DIM / 16; i += 128) {
+    for (int i = t; i < 3 * I8_NB * IDX_DIM / 16; i += QT * 8) {
         const int p = i / (I8_NB * IDX_DIM / 16), rem = i % (I8_NB * IDX_DIM / 16);
         const int r = rem / (IDX_DIM / 16), c = rem % (IDX_DIM / 16);
         int4 v = make_int4(0, 0, 0, 0);
@@ -4282,11 +4284,20 @@ bool qsa_block_scores_i8(const float* dead, const float* q_idx, const int32_t* s
     i8_split_rows_kernel<<<(unsigned) ((qrows + 7) / 8), 256, 0, st>>>(q_idx, qrows, reinterpret_cast<int8_t*>(base + L.qp),
                                                                      L.qps, reinterpret_cast<float*>(base + L.qs));
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-    const dim3 grid((unsigned) ((reach + I8_NB - 1) / I8_NB), (unsigned) ((nq + I8_QT - 1) / I8_QT));
-    block_scores_i8_kernel<<<grid, 128, 0, st>>>(reinterpret_cast<const int8_t*>(base + L.qp), L.qps,
-                                                 reinterpret_cast<const float*>(base + L.qs),
-                                                 reinterpret_cast<const int8_t*>(base + L.kp), L.kps,
-                                                 reinterpret_cast<const float*>(base + L.ks), steps, nq, max_blocks, scores);
+    static const int qt = [] {
+        const char* v = std::getenv("STRATA_QSA_I8_QT");
+        const int x = v != nullptr ? std::atoi(v) : 32;
+        return x == 16 || x == 64 ? x : 32;
+    }();
+    const dim3 grid((unsigned) ((reach + I8_NB - 1) / I8_NB), (unsigned) ((nq + qt - 1) / qt));
+    auto go = [&](auto kern, int threads) {
+        kern<<<grid, threads, 0, st>>>(reinterpret_cast<const int8_t*>(base + L.qp), L.qps, reinterpret_cast<const float*>(base + L.qs),
+                                       reinterpret_cast<const int8_t*>(base + L.kp), L.kps, reinterpret_cast<const float*>(base + L.ks),
+                                       steps, nq, max_blocks, scores);
+    };
+    if (qt == 16) go(block_scores_i8_kernel<16>, 128);
+    else if (qt == 64) go(block_scores_i8_kernel<64>, 512);
+    else go(block_scores_i8_kernel<32>, 256);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa i8 scores: %s\n", cudaGetErrorString(e)); std::exit(1); }
