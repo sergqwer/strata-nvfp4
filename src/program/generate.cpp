@@ -7168,6 +7168,9 @@ int main(int argc, char** argv) {
     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
     // exact `Prefill::bytes_needed` as soon as it can.
     bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();   // (0.2.10: the auto cache sizing below can clear it, see AUTO NO-BORROW)
+    // bat2: VRAM (MiB, beside --vram-reserve-mib) the elastic K/V leaves free when it grows into free VRAM before it takes
+    // expert cache slots: the prompt path's own buffers + 3 GiB, set where they were priced (-1: always the cache first)
+    int64_t kvg_keep_mib = -1;
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
     // here - without it a `--no-prefill-borrow` split filled the cards and the draft head no longer fit)
@@ -9960,6 +9963,7 @@ int main(int argc, char** argv) {
                              (long long) own_mib, (long long) o.prefill_chunk, fits ? "fit" : "do not fit", (long long) room_mib, o.vram_reserve_mib,
                              (long long) kKeepMib, fits ? ": no loan of cache slots" : ": the loan stays");
                 if (fits) {
+                    kvg_keep_mib = own_mib + kKeepMib;   // bat2: the elastic K/V may grow into free VRAM beyond this
                     o.no_prefill_borrow = true;
                     pf_borrow = false;
                     o.prefill_auto = false;
@@ -11985,9 +11989,21 @@ int main(int argc, char** argv) {
         if (need == 0) { if (kv_owner == 0) kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
         int64_t gave = 0, moved = 0;
+        // bat2: free VRAM first.  The cache held every expert and the card still had GBs free (the prompt path's own
+        // buffers fit beside them), yet each slot's K/V growth evicted experts (8 slots x 16K: 384 slots, 1.1% of a c=8
+        // window's routed entries on the CPU, 0.5 of 7.5 ms).  Chunks beyond kvg_keep_mib + the reserve come new;
+        // only the rest from the cache.  STRATA_KVG_FRESH_FIRST=0: the cache first, as before.
+        int64_t need_cache = need;
+        static const bool fresh_first = [] { const char* v = std::getenv("STRATA_KVG_FRESH_FIRST"); return v == nullptr || v[0] != '0'; }();
+        if (fresh_first && kvg.from_cache && kvg_keep_mib >= 0) {
+            const int64_t G = (int64_t) strata::core::vmm_granularity();
+            const int64_t room = (int64_t) strata::core::device_free_bytes() - ((kvg_keep_mib + o.vram_reserve_mib) << 20);
+            const int64_t fresh_ok = room > 0 && G > 0 ? room / G : 0;
+            need_cache = std::max<int64_t>(0, need - fresh_ok - (int64_t) kvg.spare.size()) + (int64_t) kvg.spare.size();
+        }
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
         // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
-        if (kvg.from_cache) {
+        if (kvg.from_cache && need_cache > 0) {
             strata::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = strata::core::vmm_granularity();
             std::vector<int32_t> owner;   // slot -> residency index
@@ -12009,7 +12025,7 @@ int main(int argc, char** argv) {
                 for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
                 return k;
             };
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
+            while ((int64_t) kvg.spare.size() + freeable() < need_cache && kvg.lo > kvg.floor) {
                 if (owner.empty()) {
                     owner.assign((size_t) xcache.slots(), -1);
                     for (size_t i = 0; i < host_res.size(); ++i)
@@ -12092,7 +12108,7 @@ int main(int argc, char** argv) {
                      (double) strata::core::qsa_kv_elastic_mapped_bytes(kv_owner) / 1073741824.0,
                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
-                     fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+                     fresh > 0 ? (need_cache < need ? " - and new VRAM (free beside the prompt buffers)" : " - and new VRAM, the cache being at its floor") : "");
         if (!ok)
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
