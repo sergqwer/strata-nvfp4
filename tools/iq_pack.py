@@ -282,7 +282,7 @@ def qwen4_fused_splits(model: Model) -> dict:
     All are row-major in the output dimension (GGUF ne1), so each part is a contiguous row range.  Returns
     source name -> [(target name, first row, end row, target shape)]; empty for every other model.
     """
-    meta = model.files[0].metadata
+    meta = model.files[0].metadata if getattr(model, "files", None) else {}   # the fork's header-only test models carry no files
     if meta.get("general.architecture") != "qwen4exp":
         return {}
     if "qwen4exp.nextn_predict_layers" not in meta or not any(
@@ -523,7 +523,7 @@ def expert_layout(model: Model, src: pathlib.Path):
     shards do not start their data section at the same byte, so one role's data_start must not be used for
     another's (per-role data_start as in #255, gopinath87607)."""
     T = {n: w[1] for n, w in model.where.items()}
-    meta = model.files[0].metadata
+    meta = model.files[0].metadata if getattr(model, "files", None) else {}   # the fork's header-only test models carry no files
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     # An in-file MTP block is not a routing layer of the trunk: the engine's table has exactly n_layers entries
     # (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1 -> 40).  Its experts come from the drafter, if any.

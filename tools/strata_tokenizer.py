@@ -97,6 +97,10 @@ def _sequence_findall(patterns, text: str) -> list[str]:
     return pieces
 
 
+# Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
+IGNORE_MERGES_PRES = ("qwen4",)
+
+
 class UnknownPreTokenizer(ValueError):
     """The model names a pre-tokenizer type this file has no splitting rule for."""
 
@@ -121,7 +125,7 @@ class Tokenizer:
         self.pre = pre
         # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp reads it
         # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true): a whole piece that is in the vocabulary is one token.
-        self.ignore_merges = pre == "qwen4"
+        self.ignore_merges = pre in IGNORE_MERGES_PRES
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
@@ -544,6 +548,7 @@ def extract(gguf_path, out_dir) -> dict:
         "n_merges": len(tk.ranks),
         "special_ids": tk.special_ids,
         "add_bos_token": False,
+        "ignore_merges": bool(getattr(tk, "ignore_merges", False)),   # Qwen4 ("qwen4" pre), as upstream writes it
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "pre_pattern": QWEN35_PATTERN,
