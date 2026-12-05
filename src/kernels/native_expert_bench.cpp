@@ -60,7 +60,9 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    // Flash-Next's expert geometry unless BENCH_H / BENCH_FF (Qwen4-35B-A3B: 2048 / 512)
+    const int64_t H = std::getenv("BENCH_H") ? std::atoll(std::getenv("BENCH_H")) : 2560;
+    const int64_t FF_FULL = std::getenv("BENCH_FF") ? std::atoll(std::getenv("BENCH_FF")) : 640, FF = FF_FULL;
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -93,6 +95,20 @@ int main(int argc, char** argv) {
             std::memcpy(b + f.up_off, gguf.tensor_data(*t[1]) + E * ff.up_off, f.up_off);
             for (int64_t r = 0; r < H; ++r)
                 std::memcpy(b + f.down_off + r * drow, gguf.tensor_data(*t[2]) + E * dsz_full + r * drow_full, drow);
+        }
+        {   // NVFP4 / Q4I: the blob's {s_gate, s_up, s_down, 0} tail (the GGUF keeps the scales apart): 1.0, or the layer's own
+            const auto L0 = K::native_expert_layout(f.gu_type, f.d_type, H, FF);
+            if (L0.tail_off && L0.tail_off + 16 <= f.bytes) {
+                const float* sc[3] = {};
+                for (const auto& ti : gguf.tensors())
+                    for (int r = 0; r < 3; ++r)
+                        if (ti.name == "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.scale") sc[r] = (const float*) gguf.tensor_data(ti);
+                for (int g = 0; g < G; ++g) {
+                    const size_t E = (size_t) ((g * 37 + 5) % 256);
+                    float tail[4] = {sc[0] ? sc[0][E] : 1.0f, sc[1] ? sc[1][E] : 1.0f, sc[2] ? sc[2][E] : 1.0f, 0.0f};
+                    std::memcpy(blobs.data() + (size_t) g * f.bytes + L0.tail_off, tail, sizeof(tail));
+                }
+            }
         }
         std::mt19937 rng(17 + l);
         std::normal_distribution<float> nd(0.f, 1.f);
@@ -175,7 +191,7 @@ int main(int argc, char** argv) {
         std::printf("hash %016llx\n", (unsigned long long) fnv);
         std::printf("layer %2d %-7s/%-6s G %d T %d | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s)"
                     " | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s) | %s\n",
-                    l, ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, T,
+                    l, f.gu_type == 99 ? "Q4I" : ggml_type_name((ggml_type) f.gu_type), f.d_type == 99 ? "Q4I" : ggml_type_name((ggml_type) f.d_type), G, T,
                     mref, us[0][0], us[0][1], gu_b / us[0][1] / 1e3, us[0][2], d_b / us[0][2] / 1e3,
                     mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
                     ndiff ? "DIFFERS" : "bitwise equal");
