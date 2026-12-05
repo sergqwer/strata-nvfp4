@@ -120,6 +120,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
                     {"STRATA_GDN_TC", "1"},
                     {"STRATA_GDN_CONVL2", "2"},
                     {"STRATA_GDN_TC_NP", "1"},
+                    // the prompt path's QSA block scores on int8 tensor cores (i8x6, FP32-level) and the dense FP16 GEMMs with
+                    // f16-accumulate chains of 64 (the Flash-Next table's pf-num pair, shape-generic): Qwen4 Geode q4i 64K prompt,
+                    // 16K chunk, x2 interleaved: select 318 -> 198 ms, GDN in-proj 504 -> 392, prompt 16338 -> 17718 tok/s
+                    {"STRATA_QSA_I8", "1"},
+                    {"STRATA_DENSE_F16C", "1"},
                 };
                 return t;
             }
