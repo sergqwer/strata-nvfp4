@@ -8054,6 +8054,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
         }
+        // STRATA_PF_CHUNK_LOG=1: the prompt's speed curve from one long read (prefill is causal: its first N tokens are
+        // read as an N-token prompt would be, same chunks).  A stream sync at each chunk end, nothing else.
+        static const bool chunk_log = [] { const char* e = std::getenv("STRATA_PF_CHUNK_LOG"); return e && e[0] == '1'; }();
+        if (chunk_log) {
+            static double last_ms = 0.0;
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            const double el = ms_since(t_start);
+            if (p0 == pos0) last_ms = 0.0;
+            const int64_t done = p0 + T - pos0;
+            std::fprintf(stderr, "pf-chunk end_token %lld elapsed_ms %.1f cum_tok_s %.1f chunk_tok_s %.1f\n", (long long) done, el,
+                         el > 0.0 ? 1000.0 * (double) done / el : 0.0, el > last_ms ? 1000.0 * (double) T / (el - last_ms) : 0.0);
+            last_ms = el;
+        }
     }
     // Do not drain the successor here. This is the overlap: an intermediate
     // stage can return while later GPUs are still processing the previous chunk.
