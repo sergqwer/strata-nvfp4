@@ -23,6 +23,7 @@
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
+#include "strata/quant/q4i.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -45,6 +46,7 @@ template<> struct Fmt<23> { static constexpr int SB = 136; };
 template<> struct Fmt<21> { static constexpr int SB = 110; };
 template<> struct Fmt<11> { static constexpr int SB = 110; };
 template<> struct Fmt<42> { static constexpr int SB = 72; };   // four 64-value Q2_0 blocks
+template<> struct Fmt<99> { static constexpr int SB = 144; };  // four 64-value Q4I blocks (the global goes on the output: native_mmvq)
 
 // a staged row of a slot: two super-blocks from the 16-byte unit holding their first byte, padded to an odd number
 // of 16-byte units so the eight rows a load touches fall in different banks
@@ -237,6 +239,31 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
         }
 #pragma unroll
         for (int q = 0; q < 4; ++q) acc[q] += dd[q >> 1] * part[q];
+    } else if constexpr (TYPE == 99) {   // Q4I: 64-value blocks d[4] (signed E4M3 per 16 values), qs[32] (byte j: value j low, j + 8 high)
+        // 32-value block i of the half = sub-blocks 2 (i & 1), + 1 of Q4I block 2n + i / 2; as Q6_K, one k16 mma per 16 values,
+        // each with its own scale: values 4t.. of a sub-block are the low (t < 2) or high nibbles of its bytes 4 (t & 1)..
+        const int o = 4 * (t & 1), sh = 4 * (t >> 1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int sa = 2 * (i & 1);
+            uint32_t lo[2], hi[2];
+            float sc0[2], sc1[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t* bp = p[h] + 36 * (2 * n + (i >> 1));
+                const uint32_t sw = ld32(bp);
+                lo[h] = (uint32_t) strata::quant::q4i_levels4((int) ((ld32(bp + 4 + 8 * sa + o) >> sh) & 0x0f0f0f0fu));
+                hi[h] = (uint32_t) strata::quant::q4i_levels4((int) ((ld32(bp + 12 + 8 * sa + o) >> sh) & 0x0f0f0f0fu));
+                sc0[h] = strata::quant::q4i_e4m3_to_f32((uint8_t) byte_of(sw, sa));
+                sc1[h] = strata::quant::q4i_e4m3_to_f32((uint8_t) byte_of(sw, sa + 1));
+            }
+            int e0[4], e1[4];
+            mma_k16(e0, lo[0], lo[1], x.b0[i]);
+            mma_k16(e1, hi[0], hi[1], x.b1[i]);
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+                acc[q] += x.d8[i][q & 1] * (sc0[q >> 1] * (float) e0[q] + sc1[q >> 1] * (float) e1[q]);
+        }
     } else if constexpr (TYPE == 8) {   // Q8_0: d, qs[32] per block; 2-byte aligned (the odd blocks' codes 4-byte)
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -1118,7 +1145,7 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
 bool dense_tc_supported(int t, int n_in) noexcept {
-    return n_in > 0 && n_in % 512 == 0 && (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8);
+    return n_in > 0 && n_in % 512 == 0 && (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8 || t == 99);
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
@@ -1127,8 +1154,8 @@ bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
 }
 
 bool dense_tc_type_on(int t) noexcept {
-    constexpr int m = 255;   // Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0
-    return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : 0)) != 0;
+    constexpr int m = 511;   // Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0, Q4I
+    return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : t == 99 ? 256 : 0)) != 0;
 }
 
 bool dense_tc_rows(const void* w, const void* x, float* y, int n_in, int n_out_full, int gsz, int gstride, int goff,
@@ -1160,6 +1187,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         case 11: launch<11>(w, x, y, n_in, n_out, ncols, s); break;
         case 42: launch<42>(w, x, y, n_in, n_out, ncols, s); break;
         case 8: launch<8>(w, x, y, n_in, n_out, ncols, s); break;
+        case 99: launch<99>(w, x, y, n_in, n_out, ncols, s); break;
         default: launch<23>(w, x, y, n_in, n_out, ncols, s); break;
     }
     const cudaError_t e = cudaGetLastError();

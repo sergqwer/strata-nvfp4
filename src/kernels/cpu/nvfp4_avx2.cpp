@@ -43,6 +43,17 @@ struct Ue4m3Table {   // ggml_ue4m3_to_fp32 (ggml-impl.h): halved for the double
     }
 };
 constexpr Ue4m3Table kUe4m3;
+struct E4m3sTable {   // Q4I's scale: signed E4M3FN, NOT halved (its levels c - 8 are not doubled), 0x7F / 0xFF read as 0
+    float v[256];
+    constexpr E4m3sTable() : v() {
+        for (int x = 0; x < 256; ++x) {
+            const int m = x & 0x7F;
+            const float mag = m == 0x7F ? 0.0f : 2.0f * kUe4m3.v[m];
+            v[x] = (x & 0x80) ? -mag : mag;
+        }
+    }
+};
+constexpr E4m3sTable kE4m3s;
 
 // software prefetch distance in bytes (STRATA_NVFP4_PREFETCH, 0 = off), as the AVX-512 rows
 // (read on first use, behind the CPU check: a static initialiser here would run on every CPU, see above)
@@ -90,9 +101,11 @@ struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once 
     }
 };
 
-template <int NT>
+// Q = true: Q4I (levels c - 8, signed E4M3 scales) - the same block, nibble order and arithmetic
+template <int NT, bool Q = false>
 inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
-    const __m128i kv = _mm_loadu_si128((const __m128i*) kvalues_fp4);
+    const __m128i kv = _mm_loadu_si128((const __m128i*) (Q ? kvalues_q4i : kvalues_fp4));
+    const float* sc = Q ? kE4m3s.v : kUe4m3.v;
     const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
@@ -104,8 +117,8 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
         const __m256i a01 = _mm256_sign_epi8(v01, v01), a23 = _mm256_sign_epi8(v23, v23);
         // lanes 0-3 ue4m3(d[0]), 4-7 d[1] (and d[2], d[3]): times a broadcast d_q8, each lane is ggml's scalar
         // ue4m3(d[s]) * d_q8, rounded the same
-        const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x[ib].d[0]]));
-        const __m256 u23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x[ib].d[2]]));
+        const __m256 u01 = _mm256_set_m128(_mm_set1_ps(sc[x[ib].d[1]]), _mm_set1_ps(sc[x[ib].d[0]]));
+        const __m256 u23 = _mm256_set_m128(_mm_set1_ps(sc[x[ib].d[3]]), _mm_set1_ps(sc[x[ib].d[2]]));
         for (int t = 0; t < NT; ++t) {
             const block_q8_0* yb = a.y[t] + 2 * ib;
             const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[0].qs);
@@ -122,13 +135,13 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
     for (int t = 0; t < NT; ++t) res[t] = hsum8(acc[t]);
 }
 
-template <int NT>
+template <int NT, bool Q = false>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff, int r0, int r1,
              float sg, float su) {
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<NT>(blob + (size_t) r * gu_row, a, g);
-        row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u);
+        row_dot<NT, Q>(blob + (size_t) r * gu_row, a, g);
+        row_dot<NT, Q>(blob + up_off + (size_t) r * gu_row, a, u);
         for (int t = 0; t < NT; ++t) {   // native_gu_rows' ggml path, operation for operation
             const float gs = g[t] * sg, us = u[t] * su;
             ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
@@ -136,11 +149,11 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, f
     }
 }
 
-template <int NT>
+template <int NT, bool Q = false>
 void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0, int r1, float scale) {
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<NT>(w + (size_t) r * row_bytes, a, res);
+        row_dot<NT, Q>(w + (size_t) r * row_bytes, a, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t] * scale;
     }
 }
@@ -156,44 +169,66 @@ inline void slices(int nt, F&& run) {
     }
 }
 
+template <bool Q>
+void gu_rows_any(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                 float* const* ff, int r0, int r1, float s_gate, float s_up) {
+    slices(nt, [&](int t0, int w) {
+        const Acts a(act + t0, w, n / QK_NVFP4);
+        float* const* f = ff + t0;
+        switch (w) {
+            case 1: gu_rows<1, Q>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 2: gu_rows<2, Q>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 3: gu_rows<3, Q>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 4: gu_rows<4, Q>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 5: gu_rows<5, Q>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 6: gu_rows<6, Q>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 7: gu_rows<7, Q>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            default: gu_rows<8, Q>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+        }
+    });
+}
+
+template <bool Q>
+void rows_any(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+              int r0, int r1, float scale) {
+    slices(nt, [&](int t0, int k) {
+        const Acts a(act + t0, k, n / QK_NVFP4);
+        float* const* o = out + t0;
+        switch (k) {
+            case 1: dot_rows<1, Q>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 2: dot_rows<2, Q>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 3: dot_rows<3, Q>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 4: dot_rows<4, Q>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 5: dot_rows<5, Q>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 6: dot_rows<6, Q>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 7: dot_rows<7, Q>(w, row_bytes, a, o, r0, r1, scale); break;
+            default: dot_rows<8, Q>(w, row_bytes, a, o, r0, r1, scale); break;
+        }
+    });
+}
+
 }  // namespace
 
 bool nvfp4_256_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlocks; }
 
 void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                        float* const* ff, int r0, int r1, float s_gate, float s_up) {
-    slices(nt, [&](int t0, int w) {
-        const Acts a(act + t0, w, n / QK_NVFP4);
-        float* const* f = ff + t0;
-        switch (w) {
-            case 1: gu_rows<1>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 2: gu_rows<2>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 3: gu_rows<3>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 4: gu_rows<4>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 5: gu_rows<5>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 6: gu_rows<6>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 7: gu_rows<7>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            default: gu_rows<8>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-        }
-    });
+    gu_rows_any<false>(blob, gu_row, up_off, n, act, nt, ff, r0, r1, s_gate, s_up);
 }
 
 void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale) {
-    slices(nt, [&](int t0, int k) {
-        const Acts a(act + t0, k, n / QK_NVFP4);
-        float* const* o = out + t0;
-        switch (k) {
-            case 1: dot_rows<1>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 2: dot_rows<2>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 3: dot_rows<3>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 4: dot_rows<4>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 5: dot_rows<5>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 6: dot_rows<6>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 7: dot_rows<7>(w, row_bytes, a, o, r0, r1, scale); break;
-            default: dot_rows<8>(w, row_bytes, a, o, r0, r1, scale); break;
-        }
-    });
+    rows_any<false>(w, row_bytes, n, act, nt, out, r0, r1, scale);
+}
+
+void q4i_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                     float* const* ff, int r0, int r1, float s_gate, float s_up) {
+    gu_rows_any<true>(blob, gu_row, up_off, n, act, nt, ff, r0, r1, s_gate, s_up);
+}
+
+void q4i_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                  int r0, int r1, float scale) {
+    rows_any<true>(w, row_bytes, n, act, nt, out, r0, r1, scale);
 }
 
 }  // namespace strata::kernels::cpu

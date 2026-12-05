@@ -755,7 +755,7 @@ inline bool pf_peer_cpu() {
 // emulated), and there routed-only lost: 2,099 tokens 714 -> 763 ms, 1,299 482 -> 549.
 inline bool cpu_share_nvfp4() {
     const auto& lay = kernels::cpu::expert_layout();
-    return lay.native && !lay.fmt.empty() && lay.fmt[0].gu_type == kernels::cpu::kNvfp4Type;
+    return lay.native && !lay.fmt.empty() && kernels::cpu::has_scale_tail(lay.fmt[0].gu_type);   // NVFP4 or Q4I (the same blob size)
 }
 // STRATA_PREFILL_CPU_SHARE_MAX (default 3072, at least 1024): with the share on, chunks below it are staged after their
 // routing - so they can hand the CPU its share - instead of streaming every expert the cards do not hold.  The share pays

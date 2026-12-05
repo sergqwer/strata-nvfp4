@@ -72,6 +72,7 @@ class GGMLQuantizationType(IntEnum):
     NVFP4 = 40
     Q1_0 = 41
     Q2_0 = 42
+    Q4I = 99   # Strata: Geode q4i in NVFP4's block (include/strata/quant/q4i.hpp)
     # Agention's llama.cpp fork (the APR trellis expert types; see tools/gguf_reader.py): gguf-py cannot open these, we can
     PTQ1_0 = 143
     TQ2_T = 144
@@ -91,7 +92,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     _Q.IQ3_XXS: (256, 98), _Q.IQ1_S: (256, 50), _Q.IQ4_NL: (32, 18), _Q.IQ3_S: (256, 110), _Q.IQ2_S: (256, 82),
     _Q.IQ4_XS: (256, 136), _Q.I8: (1, 1), _Q.I16: (1, 2), _Q.I32: (1, 4), _Q.I64: (1, 8), _Q.F64: (1, 8),
     _Q.IQ1_M: (256, 56), _Q.BF16: (1, 2), _Q.TQ1_0: (256, 54), _Q.TQ2_0: (256, 66), _Q.MXFP4: (32, 17),
-    _Q.NVFP4: (64, 36), _Q.Q1_0: (128, 18), _Q.Q2_0: (64, 18),
+    _Q.NVFP4: (64, 36), _Q.Q1_0: (128, 18), _Q.Q2_0: (64, 18), _Q.Q4I: (64, 36),
     _Q.PTQ1_0: (128, 28), _Q.TQ2_T: (128, 34), _Q.TQK6: (128, 26), _Q.TQK7: (128, 30),
     _Q.TQP5: (128, 42), _Q.TQP6: (128, 50), _Q.TQP7: (128, 58),
 }

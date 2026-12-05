@@ -47,6 +47,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <string>
@@ -3823,8 +3824,84 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_f32<IQ4NLBlock, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+// ---- Q4I dense: the per-matrix FP32 global (native_mmvq.hpp)
+namespace {
+struct Q4iScale { const float* dev; int n; };
+std::mutex g_q4i_mu;
+std::unordered_map<const void*, Q4iScale> g_q4i_scales;
+__global__ void scale_rows_kernel(float* __restrict__ y, const float* __restrict__ scale, int n_scale, int n_out, int ncols) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) n_out * ncols) return;
+    const int r = (int) (i % n_out);
+    y[i] *= scale[n_scale == 1 ? 0 : r];
+}
+}  // namespace
+
+bool native_q4i_set_scale(const void* weights, const float* host_scale, int n) {
+    if (weights == nullptr || host_scale == nullptr || n <= 0) return false;
+    native_q4i_clear_scale(weights);
+    float* d = nullptr;
+    if (cudaMalloc(&d, sizeof(float) * (size_t) n) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (cudaMemcpy(d, host_scale, sizeof(float) * (size_t) n, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(d);
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_q4i_mu);
+    g_q4i_scales[weights] = Q4iScale{d, n};
+    return true;
+}
+
+void native_q4i_clear_scale(const void* weights) {
+    std::lock_guard<std::mutex> lk(g_q4i_mu);
+    const auto it = g_q4i_scales.find(weights);
+    if (it == g_q4i_scales.end()) return;
+    cudaFree(const_cast<float*>(it->second.dev));
+    g_q4i_scales.erase(it);
+}
+
+const float* native_q4i_scale(const void* weights, int* n) noexcept {
+    std::lock_guard<std::mutex> lk(g_q4i_mu);
+    const auto it = g_q4i_scales.find(weights);
+    if (n) *n = it == g_q4i_scales.end() ? 0 : it->second.n;
+    return it == g_q4i_scales.end() ? nullptr : it->second.dev;
+}
+
+void native_scale_rows(float* y, const float* scale, int n_scale, int n_out, int ncols, void* stream) {
+    const int64_t total = (int64_t) n_out * ncols;
+    if (total <= 0 || scale == nullptr) return;
+    scale_rows_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(y, scale, n_scale, n_out, ncols);
+    launch_check();
+}
+
+namespace {
+void q4i_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__)
+    // RTX 50 (STRATA_DENSE_TC=1, the sm_120 default; cc >= 9): Basalt's int8 tensor-core GEMV as Q8_0's, else iq_kernels' dp4a rows
+    if (ncols >= 1 && ncols <= 8 && dense_tc_on() && strata::kernels::dense_tc_supported(99, n_in) &&
+        ((uintptr_t) weights & 3) == 0 && ((uintptr_t) x_q8_1 & 3) == 0)
+        strata::kernels::dense_tc(99, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    else
+#endif
+    iq_mmvq(99, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    int n = 0;
+    const float* sc = native_q4i_scale(weights, &n);
+    if (sc == nullptr) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "strata: a Q4I dense matrix has no registered global scale (native_q4i_set_scale): its output is unscaled\n");
+        }
+        return;
+    }
+    if (n != 1 && n != n_out) throw std::invalid_argument("native MMVQ: a Q4I scale of neither 1 nor n_out values");
+    native_scale_rows(y, sc, n, n_out, ncols, stream);
+}
+}  // namespace
+
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
+    return ggml_type == 99 ||
+           ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
@@ -3844,6 +3921,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 14: block_elems = 256; block_bytes = 210; break;
     case 23: block_elems = 256; block_bytes = 136; break;
     case 42: block_elems = 64; block_bytes = 18; break;
+    case 99: block_elems = 64; block_bytes = 36; break;   // Q4I
     case 16: case 17: case 18: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
@@ -3887,6 +3965,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: case 17: case 18: case 21: case 22: case 29:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 99: q4i_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;   // Q4I: iq_kernels' Fmt<99> + the global
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
 }

@@ -115,6 +115,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q1_0";
     case 42:
         return "Q2_0";
+    case 99:   // Strata: Geode q4i in NVFP4's block (include/strata/quant/q4i.hpp)
+        return "Q4I";
     // Agention's llama.cpp fork: the APR trellis expert types (docs/GYRO.md)
     case 143:
         return "PTQ1_0";
@@ -229,6 +231,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         bytes = 1;
         return true;
     case 40:   // NVFP4: 64 values = 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes
+    case 99:   // Q4I: the same block, signed E4M3 scales and 4-bit codes c (level c - 8)
         elems = 64;
         bytes = 36;
         return true;

@@ -225,6 +225,11 @@ typedef struct {
     uint8_t qs[QK_NVFP4/2];           // packed 4-bit E2M1 values (32 bytes)
 } block_nvfp4;
 static_assert(sizeof(block_nvfp4) == sizeof(uint8_t)*(QK_NVFP4/QK_NVFP4_SUB) + QK_NVFP4/2, "wrong nvfp4 block size/padding");
+// Strata Q4I (GGML_TYPE_Q4I = 99): Geode's q4i in NVFP4's block and byte order - d[s] is a SIGNED E4M3FN scale,
+// qs holds codes c (value = (c - 8) * e4m3(d[s]) * the matrix's FP32 global); include/strata/quant/q4i.hpp
+#define QK_Q4I 64
+#define QK_Q4I_SUB 16
+typedef block_nvfp4 block_q4i;
 
 #define QK5_0 32
 typedef struct {
@@ -1127,6 +1132,11 @@ GGML_TABLE_BEGIN(int8_t, kvalues_fp4, 16)
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
 GGML_TABLE_END()
 #define kvalues_mxfp4 kvalues_fp4
+
+// Q4I levels: code c -> c - 8 (Q4_0's grid, not doubled)
+GGML_TABLE_BEGIN(int8_t, kvalues_q4i, 16)
+    -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7,
+GGML_TABLE_END()
 
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f

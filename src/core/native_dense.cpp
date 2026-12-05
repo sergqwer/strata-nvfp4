@@ -214,6 +214,39 @@ struct Pending {
 };
 }
 
+// Q4I dense matrices (include/strata/quant/q4i.hpp): the FP32 global lives beside the weight as `<base>.scale` - one value, or
+// one per output row (ne1) for a projection merged from separately quantized matrices - in the same shard or another one,
+// and is registered for the device copy at `dev` (native_q4i_set_scale): the GEMVs multiply their outputs by it and the
+// prompt path's dequantizers fold it into the weights.
+static bool register_q4i_scale(const std::vector<std::string>& shards, const strata::GgufFile& gguf, const strata::TensorInfo& tensor,
+                        const void* dev, int64_t n_out, std::string& err) {
+    std::string name = tensor.name;
+    if (name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0) name.resize(name.size() - 7);
+    name += ".scale";
+    auto take = [&](const strata::GgufFile& g) -> int {   // 1 registered, 0 absent here, -1 error
+        const strata::TensorInfo* s = g.find(name);
+        if (s == nullptr) return 0;
+        uint64_t n = 1;
+        for (uint64_t d : s->shape) n *= d;
+        if (s->type != 0 || (n != 1 && n != (uint64_t) n_out)) {
+            err = "native dense: " + name + " must be F32 with 1 or " + std::to_string(n_out) + " values";
+            return -1;
+        }
+        if (!strata::kernels::native_q4i_set_scale(dev, (const float*) g.tensor_data(*s), (int) n)) {
+            err = "native dense: could not upload " + name;
+            return -1;
+        }
+        return 1;
+    };
+    int r = take(gguf);
+    for (size_t i = 0; r == 0 && i < shards.size(); ++i) {
+        const strata::GgufFile other(shards[i]);
+        r = take(other);
+    }
+    if (r == 0) err = "native dense: the Q4I matrix " + tensor.name + " has no " + name;
+    return r == 1;
+}
+
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
@@ -330,6 +363,7 @@ void NativeDense::release() {
             for (void*& b : cl)
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
+    for (const void* p : weights_) strata::kernels::native_q4i_clear_scale(p);   // (a no-op for every non-Q4I matrix)
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_)
         if (!in_dense_slab(p)) cudaFree(p);
@@ -552,6 +586,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
+                }
+                if (tensor.type == 99) {   // Q4I: the matrix's FP32 global, `<name>.scale` (F32, 1 or ne1 values)
+                    std::string serr;
+                    if (!register_q4i_scale(shards, gguf, tensor, data.get(), ref.ne1, serr)) { err = serr; return false; }
                 }
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;

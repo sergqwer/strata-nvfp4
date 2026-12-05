@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <vector>
 
 namespace strata::core {
 
@@ -24,6 +25,7 @@ NativeHead::~NativeHead() {
 void NativeHead::unload() {
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
     if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+    if (weights_) strata::kernels::native_q4i_clear_scale(weights_);   // Q4I: the head's global (a no-op otherwise)
     if (scratch_) cudaFree(scratch_);
     if (host_) cudaFreeHost(host_);   // the mapped-host fallback (weights_ is its device alias)
     else if (weights_) cudaFree(weights_);
@@ -107,6 +109,18 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+        if (type_ == 99) {   // Q4I: output.scale, the head's FP32 global (1 value or n_out), on every logits row
+            size_t sat = 0;
+            const strata::TensorInfo* st = model.find("output.scale", &sat);
+            uint64_t ns = 1;
+            if (st) for (uint64_t d : st->shape) ns *= d;
+            if (st == nullptr || st->type != 0 || (ns != 1 && ns != (uint64_t) n_out) ||
+                !strata::kernels::native_q4i_set_scale(weights_, (const float*) model.shard(sat).tensor_data(*st), (int) ns)) {
+                err = "native head: a Q4I output.weight needs output.scale (F32, 1 or n_vocab values)";
+                unload();
+                return false;
+            }
+        }
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
@@ -162,9 +176,20 @@ bool NativeHead::to_host(std::string& err) {
         err = "native head: the head could not be moved to host memory";
         return false;
     }
+    int ns = 0;   // Q4I: the global moves to the new key
+    const float* sc = strata::kernels::native_q4i_scale(weights_, &ns);
+    std::vector<float> scale_host((size_t) ns);
+    if (sc != nullptr && cudaMemcpy(scale_host.data(), sc, sizeof(float) * (size_t) ns, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFreeHost(hp);
+        err = "native head: the Q4I head's scale could not be read back";
+        return false;
+    }
+    strata::kernels::native_q4i_clear_scale(weights_);
     cudaFree(weights_);
     weights_ = dp;
     host_ = hp;
+    if (sc != nullptr) strata::kernels::native_q4i_set_scale(weights_, scale_host.data(), ns);
     return true;
 }
 

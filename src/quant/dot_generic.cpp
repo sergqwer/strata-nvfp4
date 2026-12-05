@@ -305,6 +305,37 @@ void dot_nvfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
     *s = sumf;
 }
 
+// Q4I: the NVFP4 loop with the levels c - 8 and the signed, unhalved E4M3 scale (ggml's ggml_vec_dot_q4i_q8_0_generic)
+void dot_q4i_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_Q4I == 0);
+
+    const block_q4i* STRATA_RESTRICT x = (const block_q4i*) vx;
+    const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
+
+    const int nb = n / QK_Q4I;
+
+    float sumf = 0;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        for (int s_idx = 0; s_idx < 4; ++s_idx) {
+            const float d = e4m3s_to_fp32(x[ib].d[s_idx]);
+            const int q8_block = s_idx / 2;
+            const int q8_off   = (s_idx % 2) * QK_Q4I_SUB;
+            const float dy = fp16_to_fp32(y[2*ib + q8_block].d);
+
+            int sumi_lo = 0, sumi_hi = 0;
+            for (int j = 0; j < QK_Q4I_SUB/2; ++j) {
+                const uint8_t qv = x[ib].qs[s_idx*(QK_Q4I_SUB/2) + j];
+                sumi_lo += y[2*ib + q8_block].qs[q8_off + j +             0] * kvalues_q4i[qv & 0xf];
+                sumi_hi += y[2*ib + q8_block].qs[q8_off + j + QK_Q4I_SUB/2] * kvalues_q4i[qv >>  4];
+            }
+
+            sumf += dy * d * (sumi_lo + sumi_hi);
+        }
+    }
+    *s = sumf;
+}
+
 void dot_q2_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
 
     const block_q2_K* STRATA_RESTRICT x = (const block_q2_K*) vx;
@@ -985,7 +1016,7 @@ const DotKernel kGeneric[] = {
     ENTRY(NVFP4, Q8_0, nvfp4_q8_0), ENTRY(Q2_K, Q8_K, q2_K_q8_K),   ENTRY(Q3_K, Q8_K, q3_K_q8_K),   ENTRY(Q4_K, Q8_K, q4_K_q8_K),
     ENTRY(Q5_K, Q8_K, q5_K_q8_K),   ENTRY(Q6_K, Q8_K, q6_K_q8_K),   ENTRY(IQ1_S, Q8_K, iq1_s_q8_K),  ENTRY(IQ1_M, Q8_K, iq1_m_q8_K),
     ENTRY(IQ2_XXS, Q8_K, iq2_xxs_q8_K), ENTRY(IQ2_XS, Q8_K, iq2_xs_q8_K), ENTRY(IQ2_S, Q8_K, iq2_s_q8_K), ENTRY(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
-    ENTRY(IQ3_S, Q8_K, iq3_s_q8_K), ENTRY(IQ4_XS, Q8_K, iq4_xs_q8_K),
+    ENTRY(IQ3_S, Q8_K, iq3_s_q8_K), ENTRY(IQ4_XS, Q8_K, iq4_xs_q8_K), ENTRY(Q4I, Q8_0, q4i_q8_0),
 };
 #undef ENTRY
 }  // namespace

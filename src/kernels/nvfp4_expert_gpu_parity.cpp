@@ -17,7 +17,12 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <string>
 #include <vector>
+
+// STRATA_TEST_TYPE=q4i runs the same checks on Q4I blobs (ggml type 99: NVFP4's block, levels c - 8, signed E4M3
+// scales; tools: a synthetic experts file), anything else NVFP4.
+static const ggml_type kT = [] { const char* v = std::getenv("STRATA_TEST_TYPE"); return v && std::string(v) == "q4i" ? GGML_TYPE_Q4I : GGML_TYPE_NVFP4; }();
 
 namespace k = strata::kernels;
 
@@ -30,8 +35,8 @@ void ck(cudaError_t e, const char* what) {
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: nvfp4_expert_gpu_parity pack/experts.bin [layer expert ...]\n"); return 2; }
     constexpr int64_t N = 2560, FF = 640;
-    constexpr int T = 8;
-    const k::NativeExpertLayout L = k::native_expert_layout(40, 40, N, FF);
+    const int T = [] { const char* v = std::getenv("STRATA_TEST_T"); return v ? std::atoi(v) : 8; }();   // tokens (STRATA_TEST_T, default 8)
+    const k::NativeExpertLayout L = k::native_expert_layout((int) kT, (int) kT, N, FF);
     const size_t layer_bytes = 512 * L.bytes;          // L.bytes counts the 16-byte tail
     std::vector<int> picks;
     for (int i = 2; i + 1 < argc; i += 2) { picks.push_back(std::atoi(argv[i])); picks.push_back(std::atoi(argv[i + 1])); }
@@ -39,7 +44,7 @@ int main(int argc, char** argv) {
     std::ifstream f(argv[1], std::ios::binary);
     std::mt19937 rng(9);
     std::normal_distribution<float> nd(0.f, 1.f);
-    const ggml_type_traits* tt = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    const ggml_type_traits* tt = ggml_get_type_traits(kT);
     double worst = 0;
     for (size_t pi = 0; pi < picks.size(); pi += 2) {
         const int layer = picks[pi], e = picks[pi + 1];
@@ -81,7 +86,7 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&dout, (size_t) T * N * 4), "out");
         ck(cudaMalloc(&scr, k::native_expert_scratch_bytes(T, FF)), "scratch");
         const unsigned long long ptr = (unsigned long long) db;
-        const int32_t start[2] = {0, T}, ng = 1, ids[T] = {0, 1, 2, 3, 4, 5, 6, 7};
+        const int32_t start[2] = {0, T}, ng = 1, ids[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};   // (T <= 16)
         ck(cudaMalloc(&dptr, 8), "p"); ck(cudaMemcpy(dptr, &ptr, 8, cudaMemcpyHostToDevice), "p");
         ck(cudaMalloc(&dstart, 8), "s"); ck(cudaMemcpy(dstart, start, 8, cudaMemcpyHostToDevice), "s");
         ck(cudaMalloc(&dng, 4), "n"); ck(cudaMemcpy(dng, &ng, 4, cudaMemcpyHostToDevice), "n");

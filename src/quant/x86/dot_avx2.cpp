@@ -24,6 +24,7 @@ const DotKernel kTable[] = {
     ENTRY(IQ2_XS, Q8_K, iq2_xs_q8_K), ENTRY(IQ2_S, Q8_K, iq2_s_q8_K), ENTRY(IQ3_XXS, Q8_K, iq3_xxs_q8_K), ENTRY(IQ3_S, Q8_K, iq3_s_q8_K),
     ENTRY(IQ4_XS, Q8_K, iq4_xs_q8_K),
     {generic::dot_q2_0_q8_0_generic, Type::Q2_0, Type::Q8_0, Arith::Avx2, Isa::Scalar, "avx2_q2_0_generic"},
+    ENTRY(Q4I, Q8_0, q4i_q8_0),
 };
 #undef ENTRY
 }  // namespace

@@ -5518,7 +5518,7 @@ int main(int argc, char** argv) {
     // 103 -> 117 tok/s short, 105 -> 124 at 32K (RTX 5090, PCIe 5 x16, 9950X3D; 0.10 and 0.40 both slower).
     if (o.pcie_frac < 0.0) {
         const auto& lay0 = strata::kernels::cpu::expert_layout();
-        const bool nvfp4_pack = native_pack && !lay0.fmt.empty() && lay0.fmt[0].gu_type == 40;
+        const bool nvfp4_pack = native_pack && !lay0.fmt.empty() && strata::kernels::cpu::has_scale_tail(lay0.fmt[0].gu_type);   // NVFP4 or Q4I (the same 2.76 MB blobs)
         const char* pfd = std::getenv("STRATA_PCIE_FRAC_DEFAULT");
         const bool pf_old = pfd != nullptr && std::strcmp(pfd, "old") == 0;
         // 0.2.7: gfx12 native packs start at 0.15 (see pcie_share_gfx12_default above); other cards and
@@ -7032,7 +7032,7 @@ int main(int argc, char** argv) {
             const double bw = probe_pcie_h2d_gbps(&bursts);
             // the pack's base as on CUDA0: 0.25 for NVFP4 experts (2.76 MB, twice the i-quants' 0.55 was measured on)
             const auto& lay0 = strata::kernels::cpu::expert_layout();
-            const bool nvfp4_pack = !lay0.fmt.empty() && lay0.fmt[0].gu_type == 40;
+            const bool nvfp4_pack = !lay0.fmt.empty() && strata::kernels::cpu::has_scale_tail(lay0.fmt[0].gu_type);   // (Q4I too)
             if (bw > 0.0) st.pcie_frac = pcie_frac_for_gbps(bw, nvfp4_pack ? 0.25 : 0.55);
             st.link_gbps = bw;
             std::fprintf(stderr, "strata generate: layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
@@ -15268,8 +15268,8 @@ int main(int argc, char** argv) {
             bool nvfp4_experts = false;
             if (native_pack)
                 for (const auto& f : strata::kernels::cpu::expert_layout().fmt)
-                    nvfp4_experts = nvfp4_experts || f.gu_type == strata::kernels::cpu::kNvfp4Type ||
-                                    f.d_type == strata::kernels::cpu::kNvfp4Type;
+                    nvfp4_experts = nvfp4_experts || strata::kernels::cpu::has_scale_tail(f.gu_type) ||   // NVFP4 or Q4I
+                                    strata::kernels::cpu::has_scale_tail(f.d_type);
             const bool fork_pack = native_pack && strata::kernels::cpu::expert_layout().gguf_off.empty();
             const bool tail_default_path = tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch == 0 &&
                                            decode_defaults_arch_ok() &&

@@ -764,6 +764,47 @@ class NVFP4(__Quant, qtype=GGMLQuantizationType.NVFP4):
         return (d * vals.astype(np.float32)).reshape(n_super, 64)
 
 
+class Q4I(__Quant, qtype=GGMLQuantizationType.Q4I):
+    """Strata Q4I: NVFP4's 36-byte block (d[4] then qs[32]); d is SIGNED E4M3FN (0x7F / 0xFF read as 0), the level of
+    code c is c - 8, value = level * e4m3(d[s]) (the matrix's FP32 global is applied by the engine, not stored here).
+    Sub-block s: value j in the low nibble of qs[8 s + j], value j + 8 in its high nibble."""
+
+    @staticmethod
+    def e4m3_to_fp32(x: np.ndarray) -> np.ndarray:
+        m = (x & np.uint8(0x7F)).astype(np.int32)
+        exp = (m >> 3) & 0xF
+        man = (m & 0x7).astype(np.float32)
+        mag = np.where(exp == 0, man * 2**-9, (1.0 + man / 8.0) * (2.0 ** (exp.astype(np.float32) - 7)))
+        mag = np.where(m == 0x7F, 0.0, mag)
+        return np.where((x & np.uint8(0x80)) != 0, -mag, mag).astype(np.float32)
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n = blocks.shape[0]
+        x = blocks.reshape(n, 4, 16).astype(np.float32)
+        idx = np.argmax(np.abs(x), axis=-1)[..., None]
+        big = np.take_along_axis(x, idx, axis=-1)                       # the largest-magnitude value, signed
+        mag = NVFP4.fp32_to_ue4m3(np.abs(big) / 8.0)                    # d = big / -8: negative where big > 0
+        e = np.where((big > 0) & (mag != 0), mag | np.uint8(0x80), mag).astype(np.uint8)
+        d = cls.e4m3_to_fp32(e)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            idv = np.where(d != 0, 1.0 / d, 0.0).astype(np.float32)
+        c = np.clip(np.round(x * idv) + 8, 0, 15).astype(np.uint8)    # (np.round is half-to-even; the C reference rounds away)
+        qs = (c[..., :8] | (c[..., 8:] << np.uint8(4))).astype(np.uint8)
+        return np.concatenate([e.reshape(n, 4), qs.reshape(n, 32)], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_super = blocks.shape[0]
+        d_bytes, qs = np.hsplit(blocks, [4])
+        d = cls.e4m3_to_fp32(d_bytes).reshape(n_super, 4, 1)
+        qs = qs.reshape(n_super, 4, 8)
+        lo = (qs & np.uint8(0x0F)).astype(np.int8) - 8
+        hi = (qs >> np.uint8(4)).astype(np.int8) - 8
+        vals = np.concatenate([lo, hi], axis=-1)
+        return (d * vals.astype(np.float32)).reshape(n_super, 64)
+
+
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):
     ksigns: bytes = (
         b"\x00\x81\x82\x03\x84\x05\x06\x87\x88\x09\x0a\x8b\x0c\x8d\x8e\x0f"
