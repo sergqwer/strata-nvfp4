@@ -331,7 +331,8 @@ static bool mtp_hc8_env() {
         const char* v = std::getenv("STRATA_MTP_HC8");
         if (v != nullptr) return std::atoi(v) != 0;
         const char* m = std::getenv("STRATA_HC_Q8");
-        return m != nullptr && std::atoi(m) != 0;
+        if (m == nullptr || *m == 0) return std::strcmp(strata::core::kGeometryName, "flash_next") != 0;   // a shape engine: hc8 by default (native_dense)
+        return std::atoi(m) != 0;
     }();
     return on;
 #endif

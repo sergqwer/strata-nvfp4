@@ -3695,7 +3695,7 @@ bool fused_gr_hc8_on() {
     return false;
 #else
     static const bool on = [] { const char* v = std::getenv("STRATA_HC8_NV"); return v == nullptr || std::atoi(v) != 0; }();
-    return on && hc8::kGeomOk;   // Flash-Next's shape only (hc8_read.cuh)
+    return on && hc8::kGeomOk;   // low rank a multiple of 64 in 256..512 (hc8_read.cuh): Flash-Next, q4_lite
 #endif
 }
 

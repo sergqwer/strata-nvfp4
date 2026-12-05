@@ -31,9 +31,10 @@ constexpr int UPB = N / UPC;         // 160 up blocks
 constexpr int UPR = LR / 32;         // scales per up row (10)
 constexpr int NSLOT = 8;             // counter sets (one per stream that reads)
 static_assert(N % SL == 0 && LR % RPB == 0 && SL == 32 * 16, "hc8 down geometry");
-// The up kernel is written for Flash-Next's low rank 320 (40 chunks of 8 a row, 8 rows a warp).  Another compiled shape (q4_lite: 256)
-// builds the code but never runs it: fused_gr_hc8_on() and fused_gr_hc8_repack() say no there, so the bf16 / Q8_0 reads stay in use.
-constexpr bool kGeomOk = LR == 320 && HC * UPC == 8 * WARPS && UPC == UPM_COLS;
+// Any low rank that is a multiple of 64 from 256 to 512 (Flash-Next 320: the quarter-row up kernel's 5 x 16 codes a lane;
+// q4_lite 256: 4 x 16), 4 streams of 16 up columns.  The INJF down variant (STRATA_HC8_DOWN=1) needs LR % 40 == 0 (kInjfOk).
+constexpr bool kGeomOk = LR % 64 == 0 && LR >= 256 && LR <= 512 && HC * UPC == 8 * WARPS && UPC == UPM_COLS;
+constexpr bool kInjfOk = LR % (WARPS * 5) == 0;
 static_assert(THREADS == 256 && SL / 4 == 128, "two tokens staged per pass");
 
 __device__ unsigned g_cnt[NSLOT][NRG + 1];   // arrivals per row group; the last block resets its counter
@@ -149,7 +150,7 @@ __global__ void __launch_bounds__(THREADS, INJF ? 1 : 2) hc8_down_kernel(GrMulti
                                                           const unsigned short* __restrict__ sd, float* __restrict__ part,
                                                           float* __restrict__ ssq, unsigned* __restrict__ cnt) {
     constexpr int RPB = WARPS * R, NRG = LR / RPB;
-    static_assert(!kGeomOk || LR % RPB == 0, "row groups");
+    static_assert(!kGeomOk || LR % RPB == 0 || (INJF && !kInjfOk), "row groups");   // (an INJF instance the launch never takes)
     __shared__ __align__(16) float xs[T][SL];   // float4 j of lane l's 16 columns at [j * 32 + l]
     __shared__ float red[8][T];
     __shared__ int s_last;
@@ -517,7 +518,7 @@ __global__ void __launch_bounds__(THREADS) hc8_up_kernel(GrMulti m, const int8_t
 // 4 i + 3 row i), so no lane idles and a lane does 80 of a token's FMAs (the mapping above: 128, lanes 8-31 half idle).
 // lo in shared memory in quarters 84 floats apart (the 4 quarters a load reads sit in different banks).  The 4 quarter
 // sums of a row added by two shuffles, (q0 + q1) + (q2 + q3).
-constexpr int UQ = 80, UQP = 84;
+constexpr int UQ = LR / 4, UQP = UQ + 4, NQ = UQ / 16;   // Flash-Next: 80, 84, 5
 template <int T, int PDL>
 __global__ void __launch_bounds__(THREADS) hc8_upq_kernel(GrMulti m, const int8_t* __restrict__ qu,
                                                          const unsigned short* __restrict__ su) {
@@ -529,10 +530,10 @@ __global__ void __launch_bounds__(THREADS) hc8_upq_kernel(GrMulti m, const int8_
     const int ri = lane >> 2, j = lane & 3;                       // row within the warp, quarter
     const int c = warp >> 1, dd = (warp & 1) * 8 + ri, io = c * N + d0 + dd;
     const uint4* w4 = reinterpret_cast<const uint4*>(qu + (size_t) io * LR + j * UQ);
-    uint4 wq[5];
-    unsigned short sq[5];
+    uint4 wq[NQ];
+    unsigned short sq[NQ];
 #pragma unroll
-    for (int q = 0; q < 5; ++q) {
+    for (int q = 0; q < NQ; ++q) {
         wq[q] = __ldg(w4 + q);
         sq[q] = __ldg(su + (size_t) io * UPR + ((j * UQ + 16 * q) >> 5));
     }
@@ -599,9 +600,9 @@ __global__ void __launch_bounds__(THREADS) hc8_upq_kernel(GrMulti m, const int8_
         const int k = t / HC, cc = t - k * HC;
         rsS[k][cc] = __ldg(m.a[k].rs + cc);
     }
-    float wf[5][16], sc[5];
+    float wf[NQ][16], sc[NQ];
 #pragma unroll
-    for (int q = 0; q < 5; ++q) {
+    for (int q = 0; q < NQ; ++q) {
         i8x4(wq[q].x, wf[q]); i8x4(wq[q].y, wf[q] + 4); i8x4(wq[q].z, wf[q] + 8); i8x4(wq[q].w, wf[q] + 12);
         sc[q] = h2f(sq[q]);
     }
@@ -612,7 +613,7 @@ __global__ void __launch_bounds__(THREADS) hc8_upq_kernel(GrMulti m, const int8_
         const float4* lp = reinterpret_cast<const float4*>(lo[k] + j * UQP);
         float acc = 0.0f;
 #pragma unroll
-        for (int q = 0; q < 5; ++q) {
+        for (int q = 0; q < NQ; ++q) {
             const float d = dot16(wf[q], lp[4 * q], lp[4 * q + 1], lp[4 * q + 2], lp[4 * q + 3]);
             acc = q == 0 ? __fmul_rn(sc[0], d) : __fmaf_rn(sc[q], d, acc);
         }
@@ -674,7 +675,7 @@ cudaError_t launch_t(const GrMulti& m0, const int8_t* qd, const int8_t* qu, floa
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t cd = {};
-    const bool injf = hc8_down_variant() == 1;
+    const bool injf = kInjfOk && hc8_down_variant() == 1;
     cd.gridDim = injf ? dim3(LR / (WARPS * 5), NS) : dim3(NRG + (m.a[0].w_inject != nullptr ? 1 : 0), NS);
     cd.blockDim = dim3(THREADS);
     cd.stream = st;

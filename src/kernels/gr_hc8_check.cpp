@@ -11,6 +11,7 @@
 // case is also old-vs-new bitwise.  --bench adds the LOSTAGE arm; --bench-gated times the early read
 // (fused_gr_read_multi_gated) released by a real combine_sig, as the verifier chains it (old / LOSTAGE / + ER_LATE_PASS),
 // and checks its outputs bitwise against the ungated read on the old path.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
@@ -32,7 +33,9 @@ using namespace strata::kernels;
 
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, MAXT = kFusedGrMaxT, NSETS = 24;
+// the compiled shape (Flash-Next 2560 / 4 / 320, q4_lite 2048 / 4 / 256)
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc, D = N * HC,
+              LR = (int) strata::core::kCompiledGeometry.hc_lr, MAXT = kFusedGrMaxT, NSETS = 24;
 constexpr float EPS = 1e-6f;
 
 void ck(cudaError_t e, const char* what) {
