@@ -9861,6 +9861,36 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        // ---- qwen4-q4i: NO LOAN ON A SHAPE BUILD THAT HOLDS EVERY EXPERT.  A shape build (not Flash-Next) whose card holds every expert
+        // of the profile and still has room for the prompt path's own buffers at the chunk in use (priced exactly, bytes_needed_owned:
+        // the 0.1.39 rule's 680 MiB per 1K tokens is Flash-Next's, 2.1x Qwen4's) plus kKeepMib keeps its own buffers: a loan streamed
+        // the lent experts during every chunk and copied them back after each prompt (Qwen4 q4i, --prefill 16384: 3070 slots, 112 ms a
+        // prompt).  Windows included, an explicit --prefill N included.  STRATA_PREFILL_BORROW=1 keeps the loan.
+        static constexpr bool kShapeBuild = strata::core::kCompiledGeometry.n_embd != 2560;
+        if (kShapeBuild && auto_cache && pf_borrow && o.prefill_chunk > 0 && !multi_gpu && stages.empty() && !profile.empty() &&
+            sized_slots.size() == profile.size() && std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
+            const char* eb = std::getenv("STRATA_PREFILL_BORROW");
+            if (!(eb != nullptr && eb[0] == '1')) {
+                constexpr int64_t kKeepMib = 3072;
+                uint64_t used_b = 0;
+                for (const int64_t sb : sized_slots) used_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
+                const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64;
+                const size_t fb = strata::core::device_free_bytes();
+                const int64_t room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
+                const bool fits = room_mib >= own_mib + kKeepMib;
+                std::fprintf(stderr, "strata generate: every expert fits the cache; the prompt path's own buffers (%lld MiB for a %lld-token chunk) %s "
+                                     "(%lld MiB left beside the %d MiB reserve, %lld MiB kept free)%s\n",
+                             (long long) own_mib, (long long) o.prefill_chunk, fits ? "fit" : "do not fit", (long long) room_mib, o.vram_reserve_mib,
+                             (long long) kKeepMib, fits ? ": no loan of cache slots" : ": the loan stays");
+                if (fits) {
+                    o.no_prefill_borrow = true;
+                    pf_borrow = false;
+                    o.prefill_auto = false;
+                }
+            }
+        }
+#endif
     }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // LEND (kfd_quiet.hpp), integrated gfx11 under Linux: the prompt path keeps its own buffers instead of lending cache slots, the
