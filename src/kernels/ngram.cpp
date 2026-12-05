@@ -752,6 +752,30 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
 #endif
     };
+    // qwen4-q4i: a table locked in RAM (--ple-io ram) has no page to fault: a big prompt chunk's rows are decoded on
+    // several threads (16K tokens: ~80 ms on one core, the GPU idle behind layer 0).  The same bytes into the same rows.
+    // STRATA_PLE_GATHER_THREADS=1 keeps the single loop.
+    static const unsigned par_threads = [] {
+        const char* v = std::getenv("STRATA_PLE_GATHER_THREADS");
+        return v != nullptr ? (unsigned) std::max(1, std::atoi(v)) : 8u;
+    }();
+    if (impl_->locked && impl_->data != nullptr && par_threads > 1 && n_tokens >= 1024) {
+        std::vector<std::thread> th;
+        const size_t per = (n + par_threads - 1) / par_threads;
+        for (unsigned k = 0; k < par_threads; ++k) {
+            const size_t a = (size_t) k * per, b = std::min(n, a + per);
+            if (a >= b) break;
+            th.emplace_back([this, rows, out, a, b] {   // read_row's mapped branch without its lock (held by this call)
+                for (size_t i = a; i < b; ++i) {
+                    if (rows[i] >= impl_->n_rows) std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                    else impl_->decode(impl_->data + (size_t) rows[i] * impl_->rb, out + i * PLE_HEAD_DIM);
+                }
+            });
+        }
+        for (std::thread& x : th) x.join();
+        impl_->bytes_read += (uint64_t) n * impl_->rb;
+        return true;
+    }
     hint(0, std::min(n, kWin));
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
