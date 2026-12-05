@@ -475,9 +475,11 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
+    int batch_long_ = 0;                   ///< bat2: this batch window's rows reach select_long_at() (STRATA_SELECT_LONG)
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
+        k.push_back(batch_long_);   // bat2: the long-context select has graphs of its own
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {

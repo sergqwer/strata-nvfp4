@@ -8179,7 +8179,14 @@ int main(int argc, char** argv) {
                 if (rel.find("microsoft") != std::string::npos || rel.find("wsl") != std::string::npos) stream_card = false;
             }
 #endif
-            if (!o.kv_resident_given && stream_card && g.n_qsa_layers() > 0 && vmm_cache_ok && o.batch <= 1 &&
+            // bat2: with --batch too (each slot streams its own K/V through a window of its own, see the slot sessions
+            // below), so the slots' long contexts leave the expert cache alone (4 slots x 60K: their elastic K/V took
+            // 1,330 cache slots).  STRATA_BATCH_KV_STREAM=0: --batch keeps the elastic slot K/V.
+            const bool batch_stream_ok = o.batch <= 1 || [] {
+                const char* v = std::getenv("STRATA_BATCH_KV_STREAM");
+                return v == nullptr || v[0] != '0';
+            }();
+            if (!o.kv_resident_given && stream_card && g.n_qsa_layers() > 0 && vmm_cache_ok && batch_stream_ok &&
                 o.max_context >= 131072) {
                 const char* sv = std::getenv("STRATA_KV_STREAM");
                 const uint64_t installed = strata::platform::total_physical_memory();
@@ -8187,14 +8194,19 @@ int main(int argc, char** argv) {
                 const uint64_t experts = o.pack.empty() ? 0 : (uint64_t) std::filesystem::file_size(o.pack + "/experts.bin", fec);
                 const bool q8 = o.kv == "int8" || o.kv == "q4_0" || o.kv == "k8v4";
                 const uint64_t per_cell = (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * (q8 ? 2u : 4u) + 64u;
-                const uint64_t host_kv = (uint64_t) o.max_context * (uint64_t) g.n_qsa_layers() * per_cell;
+                // (each --batch slot keeps a host copy of its whole context too)
+                const int64_t slot_ctx = o.batch_max_context > 0 ? std::min<int64_t>(o.batch_max_context, o.max_context)
+                                                                 : o.max_context;
+                const uint64_t host_kv = ((uint64_t) o.max_context + (uint64_t) std::max(o.batch, 0) * (uint64_t) slot_ctx) *
+                                         (uint64_t) g.n_qsa_layers() * per_cell;
                 const bool ram_ok = !fec && experts > 0 && installed > experts + (32ull << 30) + host_kv;
                 if ((sv == nullptr || sv[0] != '0') && ram_ok) {
                     o.kv_resident = 32768;
                     strata::core::qsa_set_kv_resident(o.kv_resident);
                     std::fprintf(stderr, "strata generate: KV streaming by default (one GPU, %lld-token context, %.1f GiB "
-                                         "installed): --no-kv-stream keeps the whole K/V in VRAM\n",
-                                 (long long) o.max_context, (double) installed / 1073741824.0);
+                                         "installed%s): --no-kv-stream keeps the whole K/V in VRAM\n",
+                                 (long long) o.max_context, (double) installed / 1073741824.0,
+                                 o.batch > 1 ? ", each --batch slot too" : "");
                 }
             }
             // (--batch: the main session's K/V is elastic as without it; the batch slots carve theirs whole, with the
@@ -8483,6 +8495,32 @@ int main(int argc, char** argv) {
         if (kv_elastic_main && !slot_elastic && !slot_fresh) strata::core::qsa_set_kv_elastic(false, 0);
         if (slot_elastic) strata::core::qsa_set_kv_elastic(true, slot_kv_init);
         std::vector<int64_t> full_dev(16, 0);   // one slot's K/V at its whole context, per device
+        // bat2: with KV streaming every slot streams too, through a VRAM window of STRATA_BATCH_KV_RESIDENT cells a layer
+        // (default 16384, never above the main session's window): the slot's whole K/V in pinned RAM, only the blocks its
+        // selections name in VRAM (resolved per slot in the batch windows), so long slot contexts take no expert cache
+        const int64_t main_kv_resident = strata::core::qsa_kv_resident();
+        int64_t slot_kv_resident = 0;
+        if (main_kv_resident > 0) {
+            const char* v = std::getenv("STRATA_BATCH_KV_RESIDENT");
+            const int64_t asked = v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : 16384;
+            slot_kv_resident = std::max<int64_t>(std::min<int64_t>(asked, main_kv_resident),
+                                                 strata::core::qsa_kv_resident_min());
+            strata::core::qsa_set_kv_resident(slot_kv_resident);
+        }
+        // bat2 (small cards): the slot count from free VRAM.  Each slot's session is a few hundred MiB (8 slots: 2.2 GiB)
+        // that the expert cache would otherwise hold; on a card that cannot hold every expert anyway the slots stop at
+        // STRATA_BATCH_VRAM_SHARE (default 0.15) of the VRAM free before them (2 at least).  A card that holds every expert
+        // beside them keeps every slot asked for.  STRATA_BATCH_AUTO=0: the slots asked for, whatever they cost.
+        const bool slots_auto = stages.empty() && [] { const char* v = std::getenv("STRATA_BATCH_AUTO"); return v == nullptr || v[0] != '0'; }();
+        const double slots_share = [] { const char* v = std::getenv("STRATA_BATCH_VRAM_SHARE"); return v != nullptr && std::atof(v) > 0 ? std::atof(v) : 0.15; }();
+        const uint64_t slots_free0 = strata::core::device_free_bytes();
+        const uint64_t slots_experts = [&]() -> uint64_t {
+            std::error_code ec;
+            const uint64_t b = o.pack.empty() ? 0 : (uint64_t) std::filesystem::file_size(o.pack + "/experts.bin", ec);
+            return ec ? 0 : b;
+        }();
+        // what must stay beside the experts for all of them to be resident: the reserve, the drafters, buffers, the graphs
+        const uint64_t slots_beside = ((uint64_t) std::max(o.vram_reserve_mib, 0) << 20) + (1536ull << 20);
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
@@ -8494,6 +8532,21 @@ int main(int argc, char** argv) {
             const uint64_t bytes = strata::core::session_bytes(g, batch_slot_ctx, K, lo, hi);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
+                if (k == 0 && slots_auto && b >= 2 && slots_experts > 0) {
+                    const uint64_t now = strata::core::device_free_bytes();
+                    const uint64_t used = slots_free0 > now ? slots_free0 - now : 0;
+                    const uint64_t per = used / (uint64_t) b;
+                    if (now < slots_experts + slots_beside + per &&
+                        (double) (used + per) > slots_share * (double) slots_free0) {
+                        std::fprintf(stderr, "strata generate: --batch %d: %d slots - the card cannot hold every expert (%.2f GiB) "
+                                             "beside more, and the slots stop at %.0f%% of the %.2f GiB free before them "
+                                             "(%.2f GiB each; STRATA_BATCH_VRAM_SHARE, STRATA_BATCH_AUTO=0 keeps %d)\n",
+                                     o.batch, b, (double) slots_experts / 1073741824.0, 100.0 * slots_share,
+                                     (double) slots_free0 / 1073741824.0, (double) per / 1073741824.0, o.batch);
+                        fit = b;
+                        break;
+                    }
+                }
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
                 if (slot_elastic || fresh_here) strata::core::qsa_set_kv_elastic_owner(1 + b);
@@ -8531,6 +8584,15 @@ int main(int argc, char** argv) {
                                  "free\n", (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0,
                          (long long) batch_slot_ctx, batch_slot_ctx < o.max_context ? ", --batch-max-context" : "",
                          (double) fb / 1073741824.0);
+        }
+        if (main_kv_resident > 0) {
+            strata::core::qsa_set_kv_resident(main_kv_resident);
+            const bool streamed = !bslot_ss.empty() && !bslot_ss[0].empty() && g.n_qsa_layers() > 0 &&
+                                  bslot_ss[0][0]->qsa_states[bslot_ss[0][0]->qsa_primary()].kv_mode == 1;
+            std::fprintf(stderr, "strata generate: --batch: %s\n", streamed
+                ? ("each slot streams its K/V: " + std::to_string((long long) slot_kv_resident) +
+                   " cells a QSA layer in VRAM (STRATA_BATCH_KV_RESIDENT), the rest in pinned RAM").c_str()
+                : "the slots' context fits their KV window: not streamed");
         }
         batch_kv_elastic = (slot_elastic || slot_fresh) && !bslot_ss.empty() && !bslot_ss[0].empty();
         batch_kv_fresh = slot_fresh && batch_kv_elastic;
