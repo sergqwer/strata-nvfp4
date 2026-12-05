@@ -3,11 +3,22 @@
 
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+
+namespace {
+// the default build's shape (Flash-Next); a shape engine (-DSTRATA_GEOMETRY=q4_lite ...) is not
+constexpr bool compiled_flash_next() {
+    const char* a = strata::core::kGeometryName;
+    const char* b = "flash_next";
+    while (*a != 0 && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+}  // namespace
 
 namespace strata::core {
 
@@ -97,6 +108,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         // cost quality not much more than the run-to-run noise"); STRATA_NVFP4_SM120=0 turns the whole table off, each switch's
         // own =0 turns it off alone.  Measured on an RTX 5090 with the GPTQ pack (dec/int NOTES-int.md, NOTES-hc8.md, NOTES-gdn.md):
         if (off("STRATA_NVFP4_SM120") || defaults026) return t;
+        // a shape engine (q4_lite: Qwen4-35B-A3B) runs upstream's paths: these switches were measured on Flash-Next only, and some
+        // (the prompt path's group scratch / HC region) are written for its shape.  STRATA_NVFP4_SM120=1 brings the table back for an A/B.
+        if (!compiled_flash_next()) {
+            const char* v = std::getenv("STRATA_NVFP4_SM120");
+            if (v == nullptr || std::atoi(v) == 0) return t;
+        }
         t = {
             // hc8: the 8-bit hyper-connection read (fused_gr.cu hc8_read.cuh).  Decode struct +3.6% (DFlash2) / +5.8% (MTP spec 8);
             // teacher-forced argmax 96.10% / KL 0.0152 against the noise floor 96.52% / 0.0118, NLL not worse.

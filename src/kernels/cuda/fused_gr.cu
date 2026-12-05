@@ -1612,7 +1612,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_v5_kernel(GrMulti m, const floa
     constexpr int T = MAX_T;
     const int d0 = blockIdx.x * UPM_COLS;
     constexpr int RPW = HC * UPM_COLS / WARPS;     // 8 rows per warp: row warp + q * WARPS
-    static_assert(RPW == 8 && LR / 8 - 32 == 8, "the second chunks below: 8 rows x 8 lanes over 32 lanes");
+    // Flash-Next low rank 320 only; another compiled shape builds it but gr_v5_mode() never picks it there
+    static_assert(LR != 320 || (RPW == 8 && LR / 8 - 32 == 8), "the second chunks below: 8 rows x 8 lanes over 32 lanes");
     Bf16x8 wa[RPW], wb[2];
     const int lb_ = lane & 7, qb = lane >> 3;      // this lane's second-chunk dots: chunk 32 + lb_ of rows qb, qb + 4
 #pragma unroll
@@ -1807,7 +1808,7 @@ int gr_v5_mode() {
         const char* v = std::getenv("STRATA_GR_V5");
         g_gr_v5 = v != nullptr && std::atoi(v) == 1 ? 1 : 0;
     }
-    return g_gr_v5;
+    return LR == 320 ? g_gr_v5 : 0;   // the v5 up kernel is the Flash-Next shape only (gr_up_v5_kernel)
 }
 #if !defined(__HIPCC__)
 template <int TT, bool EX>
@@ -3694,7 +3695,7 @@ bool fused_gr_hc8_on() {
     return false;
 #else
     static const bool on = [] { const char* v = std::getenv("STRATA_HC8_NV"); return v == nullptr || std::atoi(v) != 0; }();
-    return on;
+    return on && hc8::kGeomOk;   // Flash-Next's shape only (hc8_read.cuh)
 #endif
 }
 
@@ -3703,7 +3704,7 @@ bool fused_gr_hc8_repack(void* q8, int64_t n_blocks) {
     (void) q8; (void) n_blocks;
     return false;
 #else
-    if (q8 == nullptr || n_blocks <= 0) return false;
+    if (q8 == nullptr || n_blocks <= 0 || !hc8::kGeomOk) return false;
     if (hc8_is_split(q8)) return true;   // a table shared by two loads: once
     void* tmp = nullptr;
     const size_t bytes = (size_t) n_blocks * 34;

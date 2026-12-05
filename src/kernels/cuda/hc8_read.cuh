@@ -31,7 +31,9 @@ constexpr int UPB = N / UPC;         // 160 up blocks
 constexpr int UPR = LR / 32;         // scales per up row (10)
 constexpr int NSLOT = 8;             // counter sets (one per stream that reads)
 static_assert(N % SL == 0 && LR % RPB == 0 && SL == 32 * 16, "hc8 down geometry");
-static_assert(LR == 320 && HC * UPC == 8 * WARPS && UPC == UPM_COLS, "hc8 up geometry: 40 chunks of 8 a row, 8 rows a warp");
+// The up kernel is written for Flash-Next's low rank 320 (40 chunks of 8 a row, 8 rows a warp).  Another compiled shape (q4_lite: 256)
+// builds the code but never runs it: fused_gr_hc8_on() and fused_gr_hc8_repack() say no there, so the bf16 / Q8_0 reads stay in use.
+constexpr bool kGeomOk = LR == 320 && HC * UPC == 8 * WARPS && UPC == UPM_COLS;
 static_assert(THREADS == 256 && SL / 4 == 128, "two tokens staged per pass");
 
 __device__ unsigned g_cnt[NSLOT][NRG + 1];   // arrivals per row group; the last block resets its counter
@@ -147,7 +149,7 @@ __global__ void __launch_bounds__(THREADS, INJF ? 1 : 2) hc8_down_kernel(GrMulti
                                                           const unsigned short* __restrict__ sd, float* __restrict__ part,
                                                           float* __restrict__ ssq, unsigned* __restrict__ cnt) {
     constexpr int RPB = WARPS * R, NRG = LR / RPB;
-    static_assert(LR % RPB == 0, "row groups");
+    static_assert(!kGeomOk || LR % RPB == 0, "row groups");
     __shared__ __align__(16) float xs[T][SL];   // float4 j of lane l's 16 columns at [j * 32 + l]
     __shared__ float red[8][T];
     __shared__ int s_last;
