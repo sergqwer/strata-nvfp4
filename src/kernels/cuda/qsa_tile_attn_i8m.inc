@@ -18,8 +18,10 @@ constexpr int M_CB = M_CH / 4;
 constexpr int M_VTS = M_CH + 16;  // vt row stride in bytes (48: conflict-free b-fragment reads)
 static_assert(M_CH == CH, "the i8m kernel walks the union in the same chunks as tile_attn_kernel");
 
-__device__ int g_i8m_dbg;   // STRATA_I8M_DBG (timing probe, results wrong): 1 no math, 2 no V transpose, 4 no K/V loads
+__device__ int g_i8m_dbg;   // STRATA_I8M_DBG (timing probe, results wrong): 1 no math, 2 no V transpose, 4 no K/V loads, 8 no p . v, 16 no q . k MMAs
+template <int TQN>
 struct TSmemI8M {
+    using MT = typename std::conditional<(TQN > 8), unsigned long long, uint32_t>::type;
     int8_t rk[2][M_CH][HD];       // raw K codes, 16-byte pieces XOR-swizzled by the cell (as TSmemI8)
     int8_t rv[M_CH][HD];          // raw V codes, same swizzle
     int8_t vt[HD][M_VTS];         // V codes transposed [dim][logical cell] (see vt_cell)
@@ -27,8 +29,8 @@ struct TSmemI8M {
     uint16_t rvs[M_CH][4];
     float ks[M_CH][4];
     float vs[M_CH][4];
-    uint32_t cm[M_CB];
-    USmem u;
+    MT cm[M_CB];
+    USmemT<TQN, MT> u;
 };
 
 __device__ __forceinline__ void mma_s8s8(int* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
@@ -71,16 +73,19 @@ __device__ __forceinline__ uint32_t pack4(uint32_t a, uint32_t b, uint32_t c, ui
     return (a & 255u) | ((b & 255u) << 8) | ((c & 255u) << 16) | ((d & 255u) << 24);
 }
 
-template <int PP>
-__global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __restrict__ q, QsaAttnPools p,
+template <int PP, int TQN>
+__global__ void __launch_bounds__(TQN * 16, TQN > 8 ? 1 : 2) tile_attn_i8m_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                               const int32_t* __restrict__ ids,
                                                               const int32_t* __restrict__ steps, int n_q, int n_kv,
                                                               int page_size, float scale_log2, float* __restrict__ attn,
                                                               int cap) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    TSmemI8M& S = *reinterpret_cast<TSmemI8M*>(smem_raw);
-    USmem& u = S.u;
-    const int q0 = blockIdx.x * TQ, kvh = blockIdx.y;
+    using Sm = TSmemI8M<TQN>;
+    using MT = typename Sm::MT;
+    constexpr int NT = TQN * 16;   // threads: a warp per QW queries
+    Sm& S = *reinterpret_cast<Sm*>(smem_raw);
+    auto& u = S.u;
+    const int q0 = blockIdx.x * TQN, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
     const int n_head = n_kv * GG;
     const int j0 = warp * QW + gid / GG, h0 = gid % GG, j1 = warp * QW + (gid + 8) / GG, h1 = (gid + 8) % GG;
@@ -144,7 +149,7 @@ __global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __re
     for (int i = 0; i < 32; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
     float mr[2] = {-INFINITY, -INFINITY}, lr[2] = {0.0f, 0.0f};
 
-    if (t < TQ) {
+    if (t < TQN) {
         u.ptr[t] = 0;
         u.nq[t] = q0 + t < n_q ? __ldg(steps + (size_t) (q0 + t) * kStepCount + kStepWidth) : 0;
     }
@@ -152,7 +157,7 @@ __global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __re
 
     auto row_of = [&](int c, int cc) -> long long {
         const int blk = c * M_CB + (cc >> 2);
-        if (blk >= u.U || (u.umask[blk] & (0x11111111u << (cc & 3))) == 0u) return -1;
+        if (blk >= u.U || (u.umask[blk] & ((MT) 0x1111111111111111ull << (cc & 3))) == (MT) 0) return -1;
         const int cell = u.ublk[blk] * 4 + (cc & 3);
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
         return (page * n_kv + kvh) * page_size + cell % page_size;
@@ -161,8 +166,8 @@ __global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __re
     auto issue = [&](int c, int kb) {
         if (dbg & 4) { cp_commit(); return; }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int idx = t + 128 * i, kv = idx >> 9, cc = (idx >> 4) & 31, pc = idx & 15;
+        for (int i = 0; i < 1024 / NT; ++i) {
+            const int idx = t + NT * i, kv = idx >> 9, cc = (idx >> 4) & 31, pc = idx & 15;
             const long long r = row_of(c, cc);
             const size_t off = r >= 0 ? (size_t) r * HD + pc * 16 : 0;
             int8_t* dst = (kv == 0 ? &S.rk[kb][cc][0] : &S.rv[cc][0]) + ((pc ^ (cc & 15)) << 4);
@@ -177,7 +182,7 @@ __global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __re
         cp_commit();
     };
 
-    while (next_window<128>(u, ids, q0, cap, t, lane, warp)) {
+    while (next_window<NT, TQN, MT>(u, ids, q0, cap, t, lane, warp)) {
         const int U = u.U;
         const int nch = (U + M_CB - 1) / M_CB;
         issue(0, 0);
@@ -187,8 +192,8 @@ __global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __re
             __syncthreads();
             // V raw -> vt [dim][logical cell]: thread = (4 dims, 4 logical cells), 4 of them
 #pragma unroll
-            for (int i = 0; i < 4 && !(dbg & 2); ++i) {
-                const int idx = t + 128 * i;           // 512 = 64 dim quads x 8 cell quads
+            for (int i = 0; i < 512 / NT && !(dbg & 2); ++i) {
+                const int idx = t + NT * i;           // 512 = 64 dim quads x 8 cell quads
                 const int dq = idx & 63, kq = idx >> 6;
                 uint32_t w[4];
 #pragma unroll
@@ -213,7 +218,7 @@ __global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __re
                 for (int g = 0; g < 4; ++g) S.vs[t - 32][g] = __half2float(__ushort_as_half(S.rvs[t - 32][g]));
             } else if (t < 64 + M_CB) {
                 const int blk = c * M_CB + (t - 64);
-                S.cm[t - 64] = blk < U ? u.umask[blk] : 0u;
+                S.cm[t - 64] = blk < U ? u.umask[blk] : (MT) 0;
             }
             __syncthreads();
             if (c + 1 < nch) issue(c + 1, kb ^ 1);   // rv / rvs / rk[kb ^ 1] are free now
@@ -230,7 +235,7 @@ __global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __re
                     int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0};
                     const int cell = nt * 8 + gid;
 #pragma unroll
-                    for (int k2 = 0; k2 < 2; ++k2) {
+                    for (int k2 = 0; k2 < 2 && !(dbg & 16); ++k2) {
                         const int ks = g * 2 + k2;
                         const int pc0 = ks * 2, pc1 = ks * 2 + 1;   // 16-byte pieces of dims ks*32 .. +15, +16 .. +31   // 16-byte pieces of dims ks*32 .. +15, +16 .. +31
                         const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&S.rk[kb][cell][((pc0 ^ (cell & 15)) << 4) + 4 * tig]);
@@ -255,7 +260,7 @@ __global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __re
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const int cl2 = nt * 8 + 2 * tig + (e & 1), j = e < 2 ? j0 : j1;
-                    if (((S.cm[cl2 >> 2] >> (4 * j + (cl2 & 3))) & 1u) == 0u) s[nt][e] = -INFINITY;
+                    if (((S.cm[cl2 >> 2] >> (4 * j + (cl2 & 3))) & 1) == 0) s[nt][e] = -INFINITY;
                     mx[e >> 1] = fmaxf(mx[e >> 1], s[nt][e]);
                 }
             float alpha[2];
@@ -286,7 +291,7 @@ __global__ void __launch_bounds__(128, 2) tile_attn_i8m_kernel(const float* __re
             }
             // ---- p . v per 64-dim group
 #pragma unroll
-            for (int g = 0; g < 4; ++g) {
+            for (int g = 0; g < 4 && !(dbg & 8); ++g) {
                 // p' = p * vs[cell][g]; thread cells: nt * 8 + 2 tig + (e & 1)
                 float pv[4][4];
                 float pm[2] = {0.0f, 0.0f};
