@@ -1964,6 +1964,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else {
                 if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 stamp(l, 2, grp);
+                static const bool conv_rows_on = [] {   // this fork: all slots' conv rows in one launch (STRATA_BATCH_CONV_ROWS=0: one per slot)
+                    const char* v = std::getenv("STRATA_BATCH_CONV_ROWS");
+                    return v == nullptr || v[0] != '0';
+                }();
+                if (batch_rec_ && conv_rows_on && te - tb <= 8) {
+                    strata::kernels::GdnConvRows cr;
+                    for (int t = tb; t < te;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        SessionState& sx = slot_ss(first);
+                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
+                                          (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        for (int u = first; u < t; ++u) {
+                            cr.hist[cr.n] = cx;
+                            cr.row0[cr.n] = first;
+                            cr.j[cr.n] = u - first;
+                            ++cr.n;
+                        }
+                    }
+                    strata::kernels::gdn_conv_l2_rows(cr, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows, cs);
+                } else
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -1990,6 +2011,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     join(0);
                     join(1);
                 } else {
+                static const bool ab_tok_on = [] {   // this fork: a batch window's tokens in their own grid rows (STRATA_BATCH_AB_TOK=0: off)
+                    const char* v = std::getenv("STRATA_BATCH_AB_TOK");
+                    return v == nullptr || v[0] != '0';
+                }();
+                if (!fuse_ab && !sidem && batch_rec_ && ab_tok_on && n >= 2)
+                gdn_ab_tok(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                           (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV, n, cs);
+                else
                 if (!fuse_ab && !sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
                 gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,

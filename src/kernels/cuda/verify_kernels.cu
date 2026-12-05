@@ -81,6 +81,15 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
+// this fork: the batch window's slot groups in one launch (gdn_conv_l2_rows)
+__global__ void __launch_bounds__(S) gdn_conv_l2_rows_kernel(GdnConvRows rows, const float* __restrict__ qkv,
+                                                             const float* __restrict__ w, float* __restrict__ h,
+                                                             int C, int qk_heads, float eps, bool commit) {
+    const int r = blockIdx.y;
+    const size_t o = (size_t) rows.row0[r] * C;
+    gdn_conv_l2_body(blockIdx.x, rows.j[r], const_cast<float*>(rows.hist[r]), qkv + o, w, h + o, C, qk_heads, eps, 0, commit);
+}
+
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
                                        const int32_t* __restrict__ n_keep) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -183,6 +192,18 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                           float* __restrict__ beta, int n, int h_v, int T, int fast) {
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
+}
+
+// this fork: gdn_ab_multi with one token a grid row (grid.y = token): the token's dot chain is gdn_ab_body's for that token
+// (the same j order, the same fmaf chain, the same butterfly), so every output is bitwise gdn_ab_multi_kernel's; a batch
+// window's 8 tokens no longer run one after another in each warp (gdn_ab_tok)
+__global__ void __launch_bounds__(64) gdn_ab_tok_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                                        const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+                                                        const float* __restrict__ ssm_a, float* __restrict__ gate,
+                                                        float* __restrict__ beta, int n, int h_v, int fast) {
+    const int t = blockIdx.y;
+    gdn_ab_body<1, true>(blockIdx.x, x + (size_t) t * n, wa, wb, dt, ssm_a, gate + (size_t) t * h_v, beta + (size_t) t * h_v,
+                         n, h_v, 1, fast);
 }
 
 // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
@@ -1160,6 +1181,17 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
     check("gdn_conv_l2_multi");
 }
 
+void gdn_conv_l2_rows(const GdnConvRows& rows, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
+                      float eps, bool commit, void* stream) {
+    if (!qkv || !conv_w || !h || channels % S != 0 || rows.n < 1 || rows.n > 8) {
+        std::fprintf(stderr, "gdn_conv_l2_rows: invalid arguments\n");
+        std::exit(1);
+    }
+    gdn_conv_l2_rows_kernel<<<dim3((unsigned) (channels / S), (unsigned) rows.n), S, 0, (cudaStream_t) stream>>>(
+        rows, qkv, conv_w, h, channels, qk_heads, eps, commit);
+    check("gdn_conv_l2_rows");
+}
+
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
@@ -1255,6 +1287,17 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         default: gdn_ab_multi_kernel<kVerifyMaxT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
     }
     check("gdn_ab_multi");
+}
+
+void gdn_ab_tok(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+        std::fprintf(stderr, "gdn_ab_tok: invalid arguments\n");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) ((2 * h_v + 1) / 2), (unsigned) n_tok);
+    gdn_ab_tok_kernel<<<grid, 64, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, gdn_ab_fast());
+    check("gdn_ab_tok");
 }
 
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,

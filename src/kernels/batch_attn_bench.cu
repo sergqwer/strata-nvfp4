@@ -29,6 +29,13 @@ template <typename T> T* up(const std::vector<T>& h) {
     return d;
 }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
+__global__ void __launch_bounds__(256) empty_kernel(const int* __restrict__ w, float* out) {
+    __shared__ float sq[8][256];
+    if (__ldg(w + blockIdx.z) <= (int) blockIdx.x * 64) { if (threadIdx.x < 8) out[blockIdx.x * 8 + threadIdx.x] = 0.f; return; }
+    sq[threadIdx.x / 256][threadIdx.x] = 1.f;
+    __syncthreads();
+    out[threadIdx.x] = sq[0][threadIdx.x];
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -107,6 +114,49 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(b.data(), d_b, b.size() * 4, cudaMemcpyDeviceToHost), "dl");
         std::printf("rows %d: one launch %7.2f us, per-row launches %7.2f us, %s\n", rows, t_rows, t_one,
                     std::memcmp(a.data(), b.data(), a.size() * 4) == 0 ? "bitwise" : "*** DIFFERS ***");
+    }
+    {   // 8 rows, only row 0 with cells: what an empty row costs
+        std::vector<int32_t> st2 = steps;
+        for (int r = 1; r < R; ++r) st2[(size_t) r * k::kStepCount + k::kStepWidth] = 0;
+        ck(cudaMemcpy((void*) d_steps, st2.data(), st2.size() * 4, cudaMemcpyHostToDevice), "ul");
+        pr.n = R;
+        for (int i = 0; i < 10; ++i) k::qsa_decode_attn_batch_rows(d_q, pr, d_ids, d_steps, cap, s, scratch, d_a, R, st);
+        cudaEventRecord(e0, st);
+        for (int i = 0; i < iters; ++i) k::qsa_decode_attn_batch_rows(d_q, pr, d_ids, d_steps, cap, s, scratch, d_a, R, st);
+        cudaEventRecord(e1, st);
+        ck(cudaEventSynchronize(e1), "sync");
+        float ms = 0;
+        cudaEventElapsedTime(&ms, e0, e1);
+        std::printf("8 rows, 7 of them empty: %7.2f us\n", 1000.0f * ms / (float) iters);
+        st2[k::kStepWidth] = 0;
+        ck(cudaMemcpy((void*) d_steps, st2.data(), st2.size() * 4, cudaMemcpyHostToDevice), "ul");
+        for (int rows : {1, 8}) {
+            pr.n = rows;
+            cudaEventRecord(e0, st);
+            for (int i = 0; i < iters; ++i) k::qsa_decode_attn_batch_rows(d_q, pr, d_ids, d_steps, cap, s, scratch, d_a, rows, st);
+            cudaEventRecord(e1, st);
+            ck(cudaEventSynchronize(e1), "sync");
+            cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("%d rows, all empty: %7.2f us\n", rows, 1000.0f * ms / (float) iters);
+        }
+        // a kernel that does nothing, for the launch floor
+        cudaEventRecord(e0, st);
+        for (int i = 0; i < iters; ++i) cudaMemsetAsync(d_a, 0, 4, st);
+        cudaEventRecord(e1, st);
+        ck(cudaEventSynchronize(e1), "sync");
+        cudaEventElapsedTime(&ms, e0, e1);
+        std::printf("memset 4 B: %7.2f us\n", 1000.0f * ms / (float) iters);
+        int* dz = nullptr;
+        ck(cudaMalloc(&dz, 64), "malloc");
+        ck(cudaMemset(dz, 0, 64), "memset");
+        for (int z : {1, 8}) {
+            cudaEventRecord(e0, st);
+            for (int i = 0; i < iters; ++i) empty_kernel<<<dim3(33, 2, z), 256, 0, st>>>(dz, d_a);
+            cudaEventRecord(e1, st);
+            ck(cudaEventSynchronize(e1), "sync");
+            cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("empty kernel grid 33x2x%d: %7.2f us\n", z, 1000.0f * ms / (float) iters);
+        }
     }
     return 0;
 }

@@ -35,6 +35,20 @@ inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT :
 /// `fused_gdn_conv_l2` per token.
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
+/// This fork: gdn_conv_l2_multi over a batch window's slot groups in ONE launch (grid.y = row): row r is token j[r] of
+/// its group, whose rows start at row0[r] and whose conv history is hist[r]; per row the per-group call's arithmetic
+/// (bitwise).  `commit`: every group is one row and its history keeps it, as gdn_conv_l2_multi's commit.
+/// This fork: gdn_ab_multi with each token in its own grid row (bitwise the same outputs), for wide batch windows.
+void gdn_ab_tok(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+struct GdnConvRows {
+    const float* hist[8] = {};
+    int row0[8] = {};
+    int j[8] = {};
+    int n = 0;
+};
+void gdn_conv_l2_rows(const GdnConvRows& rows, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
+                      float eps, bool commit, void* stream);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.

@@ -592,13 +592,13 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     }
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
-                                                             const int32_t* __restrict__ ids,
-                                                             const int32_t* __restrict__ step, int n_kv_heads,
-                                                             int page_size, float scale, float* __restrict__ part_acc,
-                                                             float* __restrict__ part_m, float* __restrict__ part_l,
-                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
+template <int KV_MODE, int NC_, bool DPP_>
+__device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
+                                                      const int32_t* __restrict__ ids,
+                                                      const int32_t* __restrict__ step, int n_kv_heads,
+                                                      int page_size, float scale, float* __restrict__ part_acc,
+                                                      float* __restrict__ part_m, float* __restrict__ part_l,
+                                                      int n_chunks, int cap, long long scratch_stride) {
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -737,6 +737,30 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     }
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+}
+
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
+                                                             const int32_t* __restrict__ ids,
+                                                             const int32_t* __restrict__ step, int n_kv_heads,
+                                                             int page_size, float scale, float* __restrict__ part_acc,
+                                                             float* __restrict__ part_m, float* __restrict__ part_l,
+                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks,
+                                              cap, scratch_stride);
+}
+
+// this fork: the same blocks for a batch window's rows, row blockIdx.z over its own slot's pools (rows.p[z]): one launch
+// for all rows instead of one per row (qsa_decode_attn_batch_rows), every row's arithmetic attn_chunk_kernel_pre75's
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+__global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(const float* __restrict__ q, QsaAttnPoolsRows rows,
+                                                                  const int32_t* __restrict__ ids,
+                                                                  const int32_t* __restrict__ step, int n_kv_heads,
+                                                                  int page_size, float scale, float* __restrict__ part_acc,
+                                                                  float* __restrict__ part_m, float* __restrict__ part_l,
+                                                                  int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m,
+                                              part_l, n_chunks, cap, scratch_stride);
 }
 #if !defined(__HIPCC__)
 // The drafter's one-query attention over INT8 pools (qsa_decode_attn_draft): attn_chunk_kernel_pre75<1, 2, false>'s
@@ -2155,8 +2179,13 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
     static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
     bool per_row = lane_cell_rows;
+    // this fork: PR #540's kernel (the default on sm_120, STRATA_ATTN_DAILY) runs the rows in ONE launch too
+    // (attn_chunk_rows_pre75_kernel, each row its own pools, the per-row kernel's arithmetic); before, every row was its own
+    // pair of launches, run one after another (8 rows: 183 us against 23 for one, RTX 5090, batch_attn_bench)
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    per_row = per_row || pre75_attn();
+    const bool pre_rows = !per_row && pre75_attn();
+#else
+    const bool pre_rows = false;
 #endif
 #if defined(STRATA_HIP_GFX906)
     per_row = true;
@@ -2168,6 +2197,22 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
                                   attn + (size_t) r * s.n_head * HD, 1, stream);
         return;
     }
+#if defined(STRATA_ATTN_PRE75_BUILT)
+#if defined(__HIPCC__)
+#define STRATA_ATTN_ROWS_PRE(M) attn_chunk_rows_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, \
+        (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#else
+#define STRATA_ATTN_ROWS_PRE(M) attn_chunk_rows_pre75_kernel<M><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, \
+        (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#endif
+    if (pre_rows) {
+        if (kv_mode == 3) STRATA_ATTN_ROWS_PRE(3);
+        else if (kv_mode == 2) STRATA_ATTN_ROWS_PRE(2);
+        else if (kv_mode == 1) STRATA_ATTN_ROWS_PRE(1);
+        else STRATA_ATTN_ROWS_PRE(0);
+    } else
+#undef STRATA_ATTN_ROWS_PRE
+#endif
 #define STRATA_ATTN_ROWS(M) attn_chunk_rows_kernel<M><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (kv_mode == 3) STRATA_ATTN_ROWS(3);
