@@ -4437,6 +4437,10 @@ int main(int argc, char** argv) {
     // PARALLEL_STACK_ENV).  Each switch keeps =0 as its off switch and a value the user set is kept.  Before any engine code reads them.
     strata::core::apply_parallel_defaults_cuda(true, o.batch);
     strata::core::apply_gdn_defaults_cuda(true);   // STRATA_GDN_TC=1, STRATA_GDN_CONVL2=2 (owner yes 2026-11-07; was the launcher's GDN_STACK_CUDA)
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    // this fork, Windows CUDA: the same parallel-request stack with 2 or more batch slots (RTX 5090, Qwen4 Geode q4i, 8 slots:
+    // the separate commit graph of 1.69 ms a window goes, 623 -> 778 tok/s); the GDN defaults stay Linux-only here
+    strata::core::apply_parallel_defaults_cuda(true, o.batch);
 #endif
     if (!o.prefill_cap_warn.empty() && !o.prefill_cap_warn_skip)
         std::fprintf(stderr, "strata: WARNING --prefill %s: prompt chunks of 8192 tokens or more crashed the engine "
@@ -17501,6 +17505,7 @@ int main(int argc, char** argv) {
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
+        double bt_bs0 = 0, bt_bg0 = 0, bt_bp0 = 0;   // this fork: run_slot_rows' staging / GPU / sampling at the first window
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
@@ -17837,6 +17842,7 @@ int main(int argc, char** argv) {
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
+            bool mtp_drafting = false;   // this fork: the MTP slots draft after this window (they fit the windows)
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
@@ -17913,13 +17919,23 @@ int main(int argc, char** argv) {
                 }
 #endif
             }
+            // this fork (Basalt's df2_busy_slots / df2_c4_cap idea): the MTP slots draft only while every live slot's token and
+            // its proposal fit one window (STRATA_BATCH_MTP_FIT=0: the old rotation through 8-row windows); above that the
+            // windows carry one row a slot and nobody drafts (RTX 5090, Qwen4 q4i: 8 slots rotating 4 a window 655 tok/s,
+            // one row each 778)
+            static const bool mtp_fit = [] { const char* e = std::getenv("STRATA_BATCH_MTP_FIT"); return e == nullptr || e[0] != '0'; }();
+            int n_live = 0;
+            for (const BSlot& sl : bs) n_live += sl.active && (!cvec_on || sl.cvec == win_cvec) ? 1 : 0;
+            const bool mtp_rows = batch_mtp && !batch_df2 && (!mtp_fit || 2 * n_live <= win_cap);
+            mtp_drafting = mtp_rows;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active || (cvec_on && bs[(size_t) b].cvec != win_cvec)) continue;   // strata-nvfp4: one projection a window
-                const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
-                if (S + 1 + extra > win_cap) break;
                 BSlot& q = bs[(size_t) b];
-                if (batch_mtp && !q.draft_ready && !batch_df2) {
+                const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
+                                : batch_mtp ? (mtp_rows && (q.draft_ready || !mtp_fit) ? 1 : 0) : 0;
+                if (S + 1 + extra > (batch_mtp && !mtp_rows ? (int) strata::kernels::kVerifyMaxT : win_cap)) break;
+                if (batch_mtp && !q.draft_ready && !batch_df2 && !mtp_fit) {
                     err = "batch MTP: a live slot has no draft";
                     return false;
                 }
@@ -17937,7 +17953,7 @@ int main(int argc, char** argv) {
                     ++S;
                 }
             }
-            if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+            if (batch_mtp && mtp_rows && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
@@ -17960,6 +17976,7 @@ int main(int argc, char** argv) {
             if (bt_windows == 0) {
                 bt_start = Clock::now();
                 bt_wait0 = ver.ms_wait; bt_pool0 = ver.ms_pool;
+                bt_bs0 = ver.ms_bstage; bt_bg0 = ver.ms_bgpu; bt_bp0 = ver.ms_bpost;
                 bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
                 bt_stage_wait0.assign(stages.size() + 1, 0.0);
                 bt_stage_pool0.assign(stages.size() + 1, 0.0);
@@ -18132,7 +18149,8 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
-                if (batch_mtp && !batch_df2 && sl.active) {
+                if (batch_mtp && !batch_df2 && sl.active && !mtp_drafting) sl.draft_ready = false;   // (this fork: no drafts while the slots fill the windows)
+                if (batch_mtp && !batch_df2 && sl.active && mtp_drafting) {
                     // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
                     // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
                     // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
@@ -18140,9 +18158,9 @@ int main(int argc, char** argv) {
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                     if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
                                         ver.final_R_all() + (size_t) first[t] * stride,
-                                        2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                        (size_t) nrow[t] * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                         slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                        !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
+                        !slot_mtp[(size_t) b]->draft(nrow[t], outb + first[t], pos[first[t]], keep[b] - 1,
                                                     sl.draft.data(), err)) {
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                         return false;
@@ -18203,6 +18221,8 @@ int main(int argc, char** argv) {
                 else if (!drive.d.usage.empty())
                     std::snprintf(adapt_txt, sizeof adapt_txt, "; adaptive tier: %lld rounds, %lld experts swapped in",
                                   (long long) bt_adapt_rounds, (long long) bt_adapt_swaps);
+                std::fprintf(stderr, "strata batch: run split (ms/window): staging %.3f, launch to sync %.3f, sampling %.3f\n",
+                             (ver.ms_bstage - bt_bs0) / w, (ver.ms_bgpu - bt_bg0) / w, (ver.ms_bpost - bt_bp0) / w);
                 std::fprintf(stderr, "strata batch: %lld windows, avg %.2f rows, %.2f ms/window = run %.2f (CUDA0 GPU-reach "
                                      "wait %.2f + CPU experts %.2f) + commit %.2f + emit %.2f + adapt wait %.2f; per stage "
                                      "(ms/window): %s; per layer-window: CPU experts %.2f, VRAM hits %.2f, PCIe %.2f; routed "

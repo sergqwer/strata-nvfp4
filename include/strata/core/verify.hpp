@@ -451,6 +451,7 @@ public:
     bool pcie_balance_on() const { return bal_ != nullptr && m_bal_ != nullptr; }
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
+    double ms_bstage = 0, ms_bgpu = 0, ms_bpost = 0;   ///< run_slot_rows: staging (+ capture) / launch to sync / sampling (this fork)
     int64_t windows = 0;
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
