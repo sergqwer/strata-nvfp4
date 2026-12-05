@@ -112,7 +112,18 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         // (the prompt path's group scratch / HC region) are written for its shape.  STRATA_NVFP4_SM120=1 brings the table back for an A/B.
         if (!compiled_flash_next()) {
             const char* v = std::getenv("STRATA_NVFP4_SM120");
-            if (v == nullptr || std::atoi(v) == 0) return t;
+            if (v == nullptr) {
+                // qwen4-q4i: the prompt path's GDN scan on tensor cores (conv + l2 fused, one-pass f16 products), measured on the
+                // shape engine itself: Qwen4 Geode q4i 16K (--prefill 16384) recurrence 114 -> 56 ms, conv 34 -> 23 ms, prompt
+                // 14050 -> 14826 tok/s, greedy answer unchanged.  The rest of the table stays Flash-Next's (=1 brings it all back).
+                t = {
+                    {"STRATA_GDN_TC", "1"},
+                    {"STRATA_GDN_CONVL2", "2"},
+                    {"STRATA_GDN_TC_NP", "1"},
+                };
+                return t;
+            }
+            if (std::atoi(v) == 0) return t;
         }
         t = {
             // hc8: the 8-bit hyper-connection read (fused_gr.cu hc8_read.cuh).  Decode struct +3.6% (DFlash2) / +5.8% (MTP spec 8);
