@@ -767,6 +767,97 @@ void swiglu_quant(const float* gu, void* hq, int64_t rows, const int32_t* bounds
     ck(cudaGetLastError(), "swiglu_quant");
 }
 
+// qwen4-q4i: a dense Q4I projection on the experts' int8 MMQ (Q4I's W4A8 instance), the products the decode path's int8
+// dense GEMV already runs at: X (FP16 rows) as q8_1 D4 blocks (quantize_mmq_q8_1's arithmetic, from FP16), the matrix read
+// where it lies as ONE "expert" of T rows, then the matrix's global per output column.
+__global__ void __launch_bounds__(128) q8_1_from_f16_kernel(const __half* __restrict__ x, int64_t ldx, int64_t cols,
+                                                            block_q8_1_mmq* __restrict__ y, int64_t rows) {
+    const int64_t ne0 = (cols + 511) / 512 * 512;
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) return;
+    const int64_t r = blockIdx.x;
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < cols) {
+        const __half2* h = reinterpret_cast<const __half2*>(x + r * ldx + i0);
+        const float2 a = __half22float2(h[0]), b = __half22float2(h[1]);
+        xi = make_float4(a.x, a.y, b.x, b.y);
+    }
+    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
+#pragma unroll
+    for (int offset = 32 / 8; offset > 0; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    const float d_inv = 127.0f / amax;
+    char4 c;
+    c.x = roundf(xi.x * d_inv);
+    c.y = roundf(xi.y * d_inv);
+    c.z = roundf(xi.z * d_inv);
+    c.w = roundf(xi.w * d_inv);
+    const float d = 1.0f / d_inv;
+    const int64_t k_block = i0 / QK8_1_MMQ, iqs = i0 % QK8_1_MMQ;
+    block_q8_1_mmq* yb = y + k_block * rows + r;
+    reinterpret_cast<char4*>(yb->qs)[iqs / 4] = c;
+    if (iqs % 32 == 0) yb->d4[iqs / 32] = d;
+}
+__global__ void dense_bounds_kernel(int32_t* b, int32_t rows) { b[0] = 0; b[1] = rows; }
+__global__ void dense_col_scale_kernel(float* __restrict__ y, int64_t ldy, int64_t n, int64_t rows, const float* __restrict__ sc, int ns) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * rows) return;
+    const int64_t r = i / n, c = i - r * n;
+    y[r * ldy + c] *= sc[ns == 1 ? 0 : c];
+}
+
+bool dense_q4i(const uint16_t* x, int64_t ldx, const void* w, const float* scale, int ns, float* y, int64_t ldy, int64_t rows,
+               int64_t n_out, int64_t k, void* stream) {
+#if defined(GGML_USE_HIP)
+    (void) x; (void) ldx; (void) w; (void) scale; (void) ns; (void) y; (void) ldy; (void) rows; (void) n_out; (void) k; (void) stream;
+    return false;
+#else
+    if (rows <= 0 || n_out <= 0 || k % 64 != 0 || k % 4 != 0 || (ldx > 0 && ldx % 4 != 0)) return false;
+    if (((uintptr_t) x & 7) != 0) return false;
+    static Context* ctx = nullptr;
+    static void* xq = nullptr;
+    static size_t xq_cap = 0;
+    static int32_t* ids = nullptr;
+    static int64_t ids_cap = 0;
+    static int32_t* bounds = nullptr;
+    if (ctx == nullptr) ctx = new Context();
+    const size_t need = q8_bytes(rows, k);
+    if (need > xq_cap) {
+        if (xq) cudaFree(xq);
+        xq = nullptr;
+        xq_cap = 0;
+        if (cudaMalloc(&xq, need) != cudaSuccess) { cudaGetLastError(); return false; }
+        xq_cap = need;
+    }
+    if (rows > ids_cap) {
+        if (ids) cudaFree(ids);
+        ids = nullptr;
+        ids_cap = 0;
+        const int64_t cap = std::max<int64_t>(rows, 16384);
+        if (cudaMalloc((void**) &ids, (size_t) cap * 4) != cudaSuccess) { cudaGetLastError(); return false; }
+        iota(ids, cap, stream);
+        ids_cap = cap;
+    }
+    if (bounds == nullptr && cudaMalloc((void**) &bounds, 2 * sizeof(int32_t)) != cudaSuccess) { cudaGetLastError(); bounds = nullptr; return false; }
+    const cudaStream_t st = (cudaStream_t) stream;
+    q8_1_from_f16_kernel<<<dim3((unsigned) rows, (unsigned) (pad512(k) / 512)), 128, 0, st>>>(
+        (const __half*) x, ldx > 0 ? ldx : k, k, (block_q8_1_mmq*) xq, rows);
+    dense_bounds_kernel<<<1, 1, 0, st>>>(bounds, (int32_t) rows);
+    Product p;
+    const void* wp[1] = {w};
+    p.w = w; p.type = GGML_TYPE_Q4I; p.w_rows = n_out; p.w_cols = k;
+    p.expert_bytes = matrix_bytes(GGML_TYPE_Q4I, n_out, k);
+    p.n = 1; p.xq = xq; p.bounds = bounds; p.ids = ids; p.total_rows = rows; p.max_rows = rows;
+    p.dst = y; p.ld_dst = ldy > 0 ? ldy : n_out; p.w_ptrs = wp;
+    ctx->run(p, stream);
+    if (scale != nullptr) {
+        const int64_t tot = rows * n_out;
+        dense_col_scale_kernel<<<(unsigned) ((tot + 255) / 256), 256, 0, st>>>(y, ldy > 0 ? ldy : n_out, n_out, rows, scale, ns);
+    }
+    ck(cudaGetLastError(), "dense_q4i");
+    return true;
+#endif
+}
+
 // strata-nvfp4 (pfx): the grouped FP4 GEMM (mmq_nvfp4_fp4g.cu, the 12xa unit)
 #if !defined(GGML_USE_HIP)
 }  // namespace strata::prefill::mmq

@@ -163,6 +163,11 @@ void swiglu_quant(const float* gu, void* hq, int64_t rows, const int32_t* bounds
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
+/// qwen4-q4i: Y[rows, n_out] (ldy floats a row, 0 = n_out) = X[rows, k] (FP16, ldx halves a row, 0 = k) times a dense Q4I matrix
+/// [n_out, k] read where it lies, on Q4I's int8 W4A8 MMQ (X rounded to q8_1 per 32 values, as decode's int8 dense GEMV), then
+/// times the matrix's global (`scale`: 1 value or n_out, null = none).  false: nothing launched (HIP, a shape it cannot take).
+bool dense_q4i(const uint16_t* x, int64_t ldx, const void* w, const float* scale, int ns, float* y, int64_t ldy, int64_t rows,
+               int64_t n_out, int64_t k, void* stream);
 
 /// y[i] = float(x[i]) for FP16 bits x.
 void f16_to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
