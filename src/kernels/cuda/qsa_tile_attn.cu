@@ -2,6 +2,7 @@
 #include "strata/kernels/qsa_tile_attn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -51,6 +52,18 @@ struct TSmemI8 {                // int8 KV: raw codes land, then become FP16 cod
     uint32_t cm[CB];            // the chunk's blocks' masks
     USmem u;
 };
+// p as hi + lo FP16 halves (two MMAs a product, as qsa_prompt_attn), prescaled by 2^14 so the lo halves stay out of FP16's
+// subnormals; q prescaled by a power of two per row (its largest value near 2^14).  STRATA_QSA_TILE_QLO=1 at build time
+// adds q's lo halves too (FP32-level scores, as qsa_prompt_attn), parked in the block's own output rows until the rows
+// are written: 64K attn 610 -> 1420 ms, so off.  Single FP16 p (PLO=0): kl_first geode 0.151 -> 0.236.
+#ifndef STRATA_QSA_TILE_QLO
+#define STRATA_QSA_TILE_QLO 0
+#endif
+#ifndef STRATA_QSA_TILE_PLO
+#define STRATA_QSA_TILE_PLO 1
+#endif
+constexpr float PSC = 16384.0f;
+__device__ uint32_t g_qlo_zero[128];   // the lo words of a padding row past n_q (read, never written)
 #ifndef STRATA_QSA_TILE_STAGES
 #define STRATA_QSA_TILE_STAGES 1
 #endif
@@ -209,7 +222,8 @@ __device__ bool next_window(USmem& u, const int32_t* __restrict__ ids, int q0, i
 template <bool VT>
 __device__ __forceinline__ void chunk_math(const uint32_t (&qa)[16][4], float (&o)[32][4], float (&mr)[2], float (&lr)[2],
                                            const __half (*kh)[HD + 8], const __half* vbase, const float (*ksc)[4],
-                                           const float (*vsc)[4], const uint32_t* cm, int j0, int j1, int lane) {
+                                           const float (*vsc)[4], const uint32_t* cm, int j0, int j1, int lane,
+                                           const uint32_t* __restrict__ ql0, const uint32_t* __restrict__ ql1, float qd0, float qd1) {
     const int gid = lane >> 2, tig = lane & 3;
     float s[4][4];
 #pragma unroll
@@ -222,10 +236,18 @@ __device__ __forceinline__ void chunk_math(const uint32_t (&qa)[16][4], float (&
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
             const int ks = g * 4 + kk;
+#if STRATA_QSA_TILE_QLO
+            // the lo halves of rows gid / gid + 8 at dims ks*16 + 2 tig (+8): words 2 ks, 2 ks + 1 of this thread's
+            const uint32_t qlo[4] = {ql0[2 * ks], ql1[2 * ks], ql0[2 * ks + 1], ql1[2 * ks + 1]};
+#endif
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const __half* kr = &kh[nt * 8 + gid][ks * 16 + 2 * tig];
-                mma16816(a[nt], qa[ks], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(kr), b1 = *reinterpret_cast<const uint32_t*>(kr + 8);
+                mma16816(a[nt], qa[ks], b0, b1);
+#if STRATA_QSA_TILE_QLO
+                mma16816(a[nt], qlo, b0, b1);
+#endif
             }
         }
 #pragma unroll
@@ -238,6 +260,8 @@ __device__ __forceinline__ void chunk_math(const uint32_t (&qa)[16][4], float (&
             s[nt][3] += a[nt][3] * sb;
         }
     }
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) { s[nt][0] *= qd0; s[nt][1] *= qd0; s[nt][2] *= qd1; s[nt][3] *= qd1; }
     float mx[2] = {-INFINITY, -INFINITY};
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt)
@@ -276,15 +300,25 @@ __device__ __forceinline__ void chunk_math(const uint32_t (&qa)[16][4], float (&
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
         uint32_t pa[2][4];
+#if STRATA_QSA_TILE_PLO
+        uint32_t pl[2][4];
+#endif
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
             const int c0 = kk * 16 + 2 * tig;
-            const float w0 = vsc ? vsc[c0][g] : 1.0f, w1 = vsc ? vsc[c0 + 1][g] : 1.0f;
-            const float w8 = vsc ? vsc[c0 + 8][g] : 1.0f, w9 = vsc ? vsc[c0 + 9][g] : 1.0f;
-            pa[kk][0] = h2u(s[2 * kk][0] * w0, s[2 * kk][1] * w1);
-            pa[kk][1] = h2u(s[2 * kk][2] * w0, s[2 * kk][3] * w1);
-            pa[kk][2] = h2u(s[2 * kk + 1][0] * w8, s[2 * kk + 1][1] * w9);
-            pa[kk][3] = h2u(s[2 * kk + 1][2] * w8, s[2 * kk + 1][3] * w9);
+            const float w0 = (vsc ? vsc[c0][g] : 1.0f) * PSC, w1 = (vsc ? vsc[c0 + 1][g] : 1.0f) * PSC;
+            const float w8 = (vsc ? vsc[c0 + 8][g] : 1.0f) * PSC, w9 = (vsc ? vsc[c0 + 9][g] : 1.0f) * PSC;
+            const float pv[4][2] = {{s[2 * kk][0] * w0, s[2 * kk][1] * w1}, {s[2 * kk][2] * w0, s[2 * kk][3] * w1},
+                                    {s[2 * kk + 1][0] * w8, s[2 * kk + 1][1] * w9}, {s[2 * kk + 1][2] * w8, s[2 * kk + 1][3] * w9}};
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const __half2 h = __floats2half2_rn(pv[r][0], pv[r][1]);
+                pa[kk][r] = *reinterpret_cast<const uint32_t*>(&h);
+#if STRATA_QSA_TILE_PLO
+                const float2 f = __half22float2(h);
+                pl[kk][r] = h2u(pv[r][0] - f.x, pv[r][1] - f.y);
+#endif
+            }
         }
         if constexpr (VT) {
             const __half (*vt)[CH + 8] = reinterpret_cast<const __half (*)[CH + 8]>(vbase);
@@ -294,7 +328,11 @@ __device__ __forceinline__ void chunk_math(const uint32_t (&qa)[16][4], float (&
 #pragma unroll
                 for (int kk = 0; kk < 2; ++kk) {
                     const __half* vr = &vt[d][kk * 16 + 2 * tig];
-                    mma16816(o[g * 8 + nt], pa[kk], *reinterpret_cast<const uint32_t*>(vr), *reinterpret_cast<const uint32_t*>(vr + 8));
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(vr), b1 = *reinterpret_cast<const uint32_t*>(vr + 8);
+                    mma16816(o[g * 8 + nt], pa[kk], b0, b1);
+#if STRATA_QSA_TILE_PLO
+                    mma16816(o[g * 8 + nt], pl[kk], b0, b1);
+#endif
                 }
             }
         } else {
@@ -309,6 +347,10 @@ __device__ __forceinline__ void chunk_math(const uint32_t (&qa)[16][4], float (&
                     ldsm_x4_t(r, &vh[kk * 16 + (lane & 15)][n0 + 8 * (lane >> 4)]);
                     mma16816(o[g * 8 + 2 * np], pa[kk], r[0], r[1]);
                     mma16816(o[g * 8 + 2 * np + 1], pa[kk], r[2], r[3]);
+#if STRATA_QSA_TILE_PLO
+                    mma16816(o[g * 8 + 2 * np], pl[kk], r[0], r[1]);
+                    mma16816(o[g * 8 + 2 * np + 1], pl[kk], r[2], r[3]);
+#endif
                 }
             }
         }
@@ -331,11 +373,48 @@ __global__ void __launch_bounds__(128, (I8 || NST == 2) ? 1 : 2) tile_attn_kerne
     const int j0 = warp * QW + gid / GG, h0 = gid % GG, j1 = warp * QW + (gid + 8) / GG, h1 = (gid + 8) % GG;
     const bool v0 = q0 + j0 < n_q, v1 = q0 + j1 < n_q;
 
-    // q (pre-scaled by log2(e) / sqrt(d)) as the A fragments of 16 k-steps
+    // q as the A fragments of 16 k-steps: each row times a power of two (its largest value near 2^14), split into hi
+    // (registers) and lo halves (this thread's words of its own output rows); the scores take log2(e) / sqrt(d) and the
+    // power back out (qd)
     uint32_t qa[16][4];
+    float qd0, qd1;
+    // this thread's 32 words of row j0/h0 and of row j1/h1 in the output rows (the block's own: nothing else reads them)
+    uint32_t* const ql0 = (v0 ? reinterpret_cast<uint32_t*>(attn + ((size_t) (q0 + j0) * n_head + (size_t) kvh * GG + h0) * HD)
+                              : g_qlo_zero) + 32 * tig;
+    uint32_t* const ql1 = (v1 ? reinterpret_cast<uint32_t*>(attn + ((size_t) (q0 + j1) * n_head + (size_t) kvh * GG + h1) * HD)
+                              : g_qlo_zero) + 32 * tig;
     {
         const float* qr0 = q + ((size_t) (q0 + j0) * n_head + (size_t) kvh * GG + h0) * HD;
         const float* qr1 = q + ((size_t) (q0 + j1) * n_head + (size_t) kvh * GG + h1) * HD;
+        float m0 = 0.0f, m1 = 0.0f;
+#pragma unroll
+        for (int ks = 0; ks < 16; ++ks) {
+            const int d = ks * 16 + 2 * tig;
+            if (v0) {
+                const float2 a = *reinterpret_cast<const float2*>(qr0 + d), c = *reinterpret_cast<const float2*>(qr0 + d + 8);
+                m0 = fmaxf(m0, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(c.x), fabsf(c.y))));
+            }
+            if (v1) {
+                const float2 b = *reinterpret_cast<const float2*>(qr1 + d), e = *reinterpret_cast<const float2*>(qr1 + d + 8);
+                m1 = fmaxf(m1, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(e.x), fabsf(e.y))));
+            }
+        }
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
+        int e0 = 0, e1 = 0;
+        if (m0 > 0.0f) frexpf(m0, &e0);   // m0 < 2^e0
+        if (m1 > 0.0f) frexpf(m1, &e1);
+        const float u0 = ldexpf(1.0f, 14 - e0), u1 = ldexpf(1.0f, 14 - e1);
+        qd0 = ldexpf(scale_log2, e0 - 14);
+        qd1 = ldexpf(scale_log2, e1 - 14);
+        auto split = [](float x, float y, uint32_t& hi, uint32_t& lo) {
+            const __half2 h = __floats2half2_rn(x, y);
+            const float2 f = __half22float2(h);
+            hi = *reinterpret_cast<const uint32_t*>(&h);
+            lo = h2u(x - f.x, y - f.y);
+        };
 #pragma unroll
         for (int ks = 0; ks < 16; ++ks) {
             const int d = ks * 16 + 2 * tig;
@@ -343,10 +422,15 @@ __global__ void __launch_bounds__(128, (I8 || NST == 2) ? 1 : 2) tile_attn_kerne
             const float2 b = v1 ? *reinterpret_cast<const float2*>(qr1 + d) : make_float2(0.f, 0.f);
             const float2 c = v0 ? *reinterpret_cast<const float2*>(qr0 + d + 8) : make_float2(0.f, 0.f);
             const float2 e = v1 ? *reinterpret_cast<const float2*>(qr1 + d + 8) : make_float2(0.f, 0.f);
-            qa[ks][0] = h2u(a.x * scale_log2, a.y * scale_log2);
-            qa[ks][1] = h2u(b.x * scale_log2, b.y * scale_log2);
-            qa[ks][2] = h2u(c.x * scale_log2, c.y * scale_log2);
-            qa[ks][3] = h2u(e.x * scale_log2, e.y * scale_log2);
+            uint32_t la, lb, lc, le;
+            split(a.x * u0, a.y * u0, qa[ks][0], la);
+            split(b.x * u1, b.y * u1, qa[ks][1], lb);
+            split(c.x * u0, c.y * u0, qa[ks][2], lc);
+            split(e.x * u1, e.y * u1, qa[ks][3], le);
+#if STRATA_QSA_TILE_QLO
+            if (v0) { ql0[2 * ks] = la; ql0[2 * ks + 1] = lc; }
+            if (v1) { ql1[2 * ks] = lb; ql1[2 * ks + 1] = le; }
+#endif
         }
     }
     float o[32][4];
@@ -445,7 +529,7 @@ __global__ void __launch_bounds__(128, (I8 || NST == 2) ? 1 : 2) tile_attn_kerne
                 }
                 __syncthreads();
                 if (c + 1 < nch) issue(c + 1, 0);
-                chunk_math<true>(qa, o, mr, lr, S.kh, &S.vt[0][0], S.ks, S.vs, S.cm, j0, j1, lane);
+                chunk_math<true>(qa, o, mr, lr, S.kh, &S.vt[0][0], S.ks, S.vs, S.cm, j0, j1, lane, ql0, ql1, qd0, qd1);
             } else {
                 if constexpr (NST == 1) {
                     if (c > 0) issue(c, 0);   // (chunk 0 was issued above)
@@ -456,7 +540,7 @@ __global__ void __launch_bounds__(128, (I8 || NST == 2) ? 1 : 2) tile_attn_kerne
                 uint32_t cm[CB];
 #pragma unroll
                 for (int k = 0; k < CB; ++k) cm[k] = c * CB + k < U ? u.umask[c * CB + k] : 0u;
-                chunk_math<false>(qa, o, mr, lr, S.kh[c % NST], &S.vh[c % NST][0][0], nullptr, nullptr, cm, j0, j1, lane);
+                chunk_math<false>(qa, o, mr, lr, S.kh[c % NST], &S.vh[c % NST][0][0], nullptr, nullptr, cm, j0, j1, lane, ql0, ql1, qd0, qd1);
                 __syncthreads();   // stage c & 1 is free for chunk c + 2
             }
         }
@@ -469,7 +553,7 @@ __global__ void __launch_bounds__(128, (I8 || NST == 2) ? 1 : 2) tile_attn_kerne
         float l = lr[rh];
         l += __shfl_xor_sync(0xffffffffu, l, 1);
         l += __shfl_xor_sync(0xffffffffu, l, 2);
-        const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+        const float inv = l > 0.0f ? 1.0f / (l * PSC) : 0.0f;   // (p went in times 2^14)
         const int j = rh ? j1 : j0, h = rh ? h1 : h0;
         if (q0 + j >= n_q) continue;
         float* out = attn + ((size_t) (q0 + j) * n_head + (size_t) kvh * GG + h) * HD;
@@ -536,7 +620,7 @@ bool qsa_tile_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids
     if (cc[dev] == 0) {
         int major = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cc[dev] = major > 0 ? major : -1;
+        cc[dev] = major > 0 ? strata::cc_major_of(major) : -1;   // STRATA_EMULATE_CC counts (sm_75: qsa_prompt_attn)
     }
     if (cc[dev] < 8) return false;
     return i8 ? launch_tile<true>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, dev)
