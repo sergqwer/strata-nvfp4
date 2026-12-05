@@ -4554,7 +4554,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // the taps of the layers THIS stage runs (the whole model without a split), at [row][its taps][n_embd]; on a split the callback of each stage
     // gets its own share and the engine lands them on the drafter's card
     tap_local_.clear();
-    for (int l : tap_layers_) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_) && l < g.n_layers - 1) tap_local_.push_back(l);
+    // STRATA_DF2_TAP=read (kernels/dflash2.hpp): tap l is layer l + 1's attention read output, owned by the stage that runs l + 1
+    const bool tap_rd = strata::kernels::df2_tap_at_read(g.n_embd);
+    const int tap_ro = tap_rd ? 1 : 0;
+    for (int l : tap_layers_)
+        if (l + tap_ro >= stage_lb_ && (stage_le_ < 0 || l + tap_ro < stage_le_) && l < g.n_layers - 1) tap_local_.push_back(l);
     if (!tap_local_.empty()) {
         if (tap_dev_ == nullptr &&
             cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -4564,7 +4568,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return false;
         }
         tap_slot.assign((size_t) g.n_layers, -1);
-        for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
+        for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) (tap_local_[i] + tap_ro)] = (int) i;   // by the layer that takes it
     }
 #endif
     for (int64_t c0 = 0; c0 < n; c0 += C) {
@@ -5307,6 +5311,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
+#if defined(STRATA_HAVE_DFLASH2)
+                const bool tap_mix = half == 0 && tap_rd && tap_rows > 0 && tap_slot[(size_t) l] >= 0;   // this read's `mixed` is tap l - 1
+#else
+                const bool tap_mix = false;
+#endif
                 bool upmixed = false;
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
                 if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo &&   /* strata-nvfp4 f48cb08a: gr_upmix writes mixed_bf_lo */
@@ -5337,7 +5346,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_USE_HIP)
                         float* const mix32 = m.mixed;
 #else
-                        float* const mix32 = half == 0 && pf_upmix_skip32() ? nullptr : m.mixed;
+                        float* const mix32 = half == 0 && pf_upmix_skip32() && !tap_mix ? nullptr : m.mixed;
 #endif
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
                                            mix32, m.mixed_bf, m.mixed_h, T, m.cs, m.mixed_bf_lo);
@@ -5356,6 +5365,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (tap_mix)   // DFlash2, STRATA_DF2_TAP=read: layer l - 1's tap = this attention read's output rows
+                    strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
+                                                  1, (int) tap_rows, m.cs);
+#endif
 
                 if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
@@ -7913,7 +7927,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
+                if (!tap_rd && half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
                                                   (int) HC, (int) tap_rows, m.cs);
 #endif
@@ -9116,6 +9130,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     // on_taps, in position order, once all its layers are done
     std::vector<int> tap_slot;
     const bool tap_on = !tap_layers_.empty() && on_taps && segs.size() == 1 && LB == 0 && LE == L && tap_cap_ > 0;
+    const bool tap_rd = strata::kernels::df2_tap_at_read(g.n_embd);   // STRATA_DF2_TAP=read: tap l = layer l + 1's attention read output
+    const int tap_ro = tap_rd ? 1 : 0;
     if (tap_on) {
         if (tap_dev_ == nullptr &&
             cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -9125,7 +9141,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return false;
         }
         tap_slot.assign((size_t) g.n_layers, -1);
-        for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot[(size_t) tap_layers_[i]] = (int) i;
+        for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot[(size_t) (tap_layers_[i] + tap_ro)] = (int) i;   // by the layer that takes it
     } else if (!tap_layers_.empty()) {
         err = "prefill (layer-major): the DFlash2 taps are not supported for this read";
         return false;
@@ -9240,7 +9256,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (strata::kernels::cvec().covers(l - 1))
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (tap_on && tap_slot[(size_t) (l - 1)] >= 0) {   // layer l - 1 is complete: its tapped rows of this sub-chunk, mean of the streams
+                    if (tap_on && !tap_rd && tap_slot[(size_t) (l - 1)] >= 0) {   // layer l - 1 is complete: its tapped rows of this sub-chunk, mean of the streams
                         const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
                         if (lo < T)
                             strata::kernels::df2_tap_rows(m.R + lo * D,
@@ -9392,6 +9408,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (half == 0 && tap_on && tap_rd && tap_slot[(size_t) l] >= 0) {   // STRATA_DF2_TAP=read: layer l - 1's tap, this sub-chunk's rows
+                        const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
+                        if (lo < T)
+                            strata::kernels::df2_tap_rows(m.mixed + lo * N,
+                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * tap_layers_.size() * (size_t) N + (size_t) tap_slot[(size_t) l] * (size_t) N,
+                                                          (int64_t) tap_layers_.size() * N, N, 1, (int) (T - lo), cs);
+                    }
+#endif
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);

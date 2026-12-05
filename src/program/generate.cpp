@@ -104,6 +104,7 @@
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
 #include "strata/core/draft_cap.hpp"
+#include "strata/kernels/dflash2.hpp"
 #endif
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kva.hpp"
@@ -13878,12 +13879,13 @@ int main(int argc, char** argv) {
             dland.nt.assign((size_t) n_stages, 0);
             dland.slot0.assign((size_t) n_stages, 0);
             dland.reached.assign((size_t) n_stages, 0);
+            const int ro = strata::kernels::df2_tap_at_read(g.n_embd) ? 1 : 0;   // STRATA_DF2_TAP=read: the stage that runs layer l + 1 owns tap l
             for (int k = 0; k < n_stages; ++k) {
                 const int64_t lb = k == 0 ? 0 : split_at[(size_t) k - 1], le = k + 1 < n_stages ? split_at[(size_t) k] : nl;
                 for (int l : df2.tap_layers()) {
                     if (l < 0 || l >= nl - 1) continue;
-                    if (l < lb) ++dland.slot0[(size_t) k];
-                    else if (l < le) ++dland.nt[(size_t) k];
+                    if (l + ro < lb) ++dland.slot0[(size_t) k];
+                    else if (l + ro < le) ++dland.nt[(size_t) k];
                 }
             }
             const strata::core::OnDevice on_d(df2.device());

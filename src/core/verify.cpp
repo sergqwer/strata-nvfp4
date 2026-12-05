@@ -886,7 +886,7 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
                 return false;
             }
             int slot0 = 0;
-            for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1 && l < v->lb_) ++slot0;
+            for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1 && l + (v->tap_read_ ? 1 : 0) < v->lb_) ++slot0;
             const int64_t nv = (int64_t) v->tap_layers_.size();
             for (int r = 0; r < rows; ++r) {
                 const cudaError_t ce = cudaMemcpyAsync(dst + ((size_t) r * (size_t) nt_all + (size_t) slot0) * (size_t) N,
@@ -915,7 +915,7 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             }
             // this stage's first tap among all of them: the requested layers below its first layer
             int slot0 = 0;
-            for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1 && l < v->lb_) ++slot0;
+            for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1 && l + (v->tap_read_ ? 1 : 0) < v->lb_) ++slot0;
             const int64_t nv = (int64_t) v->tap_layers_.size();
             for (int r = 0; r < rows; ++r) {
                 const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
@@ -1074,8 +1074,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (!tap_whole) tap_path = nullptr;
     if (tap_path != nullptr || !tap_req_.empty()) {
         tap_layers_.clear();
+        // STRATA_DF2_TAP=read (Qwen4's default, strata::kernels::df2_tap_at_read): target layer l's tap is layer l + 1's attention read
+        // output, taken in pre(l + 1) - the stage that runs layer l + 1 owns it
+        tap_read_ = tap_path == nullptr && strata::kernels::df2_tap_at_read(N);
+        const int ro = tap_read_ ? 1 : 0;
         if (tap_path == nullptr) {
-            for (int l : tap_req_) if (l >= lb_ && l < le_ && l < g.n_layers - 1) tap_layers_.push_back(l);
+            for (int l : tap_req_) if (l + ro >= lb_ && l + ro < le_ && l < g.n_layers - 1) tap_layers_.push_back(l);
         } else {
             const char* tl = std::getenv("STRATA_TAP_LAYERS");
             std::string list = tl != nullptr && tl[0] != '\0' ? tl : "5,15,25,35,45";
@@ -1088,7 +1092,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             }
         }
         tap_slot_.assign((size_t) g.n_layers, -1);
-        for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
+        for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) (tap_layers_[i] + ro)] = (int) i;   // indexed by the layer that takes it
         const size_t nt = tap_layers_.size();
         if (nt == 0 && tap_path == nullptr) {
             // a stage that holds none of the tapped layers: nothing to keep, nothing captured
@@ -1658,7 +1662,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (!early_read_on() || er_s_ == nullptr || er_cnt_ == nullptr || prof_on_ || G != 1 || batch_rec_ || remote_opt_ ||
             device_plan_ || !dec_batch || n < 2 || n > kFusedGrMaxT || l + 1 >= le_ || (l + 1 == 1 && ple_on) ||
             cvec().covers(l) || persist || sg_gated_[grp] || fuse_hits_on() || !native_moe_combine_enabled() ||
-            (tap_on_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0))
+            (tap_on_ && !tap_read_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0))
             return;
         const unsigned nb = native_moe_combine_multi_sig_blocks(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
         if (nb == 0) return;
@@ -1845,6 +1849,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             er_layer = -1;
         } else {
             q8_attn = gr_read_group(0, pending, inj2_, inj_);
+        }
+        if (tap_on_ && tap_read_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+            // STRATA_DF2_TAP=read: layer l - 1's tap is this layer's attention read output (mixed), all rows of the group in one launch
+            const int64_t nt = (int64_t) tap_layers_.size();
+#if defined(STRATA_HAVE_DFLASH2)
+            strata::kernels::df2_tap_rows(mixed_ + tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, N, 1, n, cs);
+#else
+            for (int t = tb; t < te; ++t)
+                cudaMemcpyAsync(tap_dev_ + ((size_t) t * nt + (size_t) tap_slot_[(size_t) l]) * N, mixed_ + t * N, (size_t) N * 4,
+                                cudaMemcpyDeviceToDevice, cs);
+#endif
         }
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
@@ -2970,7 +2985,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         stamp(l, 24, grp);
-        if (tap_on_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+        if (tap_on_ && !tap_read_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();
