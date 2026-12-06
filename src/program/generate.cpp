@@ -21825,10 +21825,20 @@ int main(int argc, char** argv) {
                     return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
                 }();
                 const bool pr_on = piped && pr_piece > 0;
+                // bat2 (opt-in): beside decoding slots on one GPU a piece is at most STRATA_BATCH_READ_PIECE tokens (unset / 0 =
+                // the buffers' chunk).  --prefill 16384, 4 x 60K read one after another beside decoding slots: 16K pieces
+                // stop the slots up to 1.14 s, 4K pieces 0.58 s - but the reads take 29.6 s instead of 21.0 (each run
+                // has a fixed cost), so it stays off by default.  A prompt read with no slot decoding keeps its chunk.
+                static const int64_t bat_piece = [] {
+                    const char* v = std::getenv("STRATA_BATCH_READ_PIECE");
+                    return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
+                }();
                 auto piece_now = [&]() -> int64_t {
-                    return pr_on ? strata::program::piped_read_piece(pr_piece, C)
-                                 : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
-                                                                     yield_chunks);
+                    int64_t p = pr_on ? strata::program::piped_read_piece(pr_piece, C)
+                                      : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
+                                                                          yield_chunks);
+                    if (!pr_on && !piped && stages.empty() && batch_on() && bat_piece > 0 && p > bat_piece) p = bat_piece;
+                    return p;
                 };
                 // the slots decode through the pipeline for budget_ms, drained before the next read
                 auto piped_decode = [&](double budget_ms, std::string& err) -> bool {
