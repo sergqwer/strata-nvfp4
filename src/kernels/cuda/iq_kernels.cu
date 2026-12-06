@@ -10,6 +10,7 @@
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/emulate.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
@@ -2646,6 +2647,54 @@ __global__ void __launch_bounds__(TB) q4i_mmvq_subw_kernel(const uint8_t* __rest
         if (valid && t == c) y[(size_t) c * n_out + row] = scale == nullptr ? v[c] : v[c] * sc;
 }
 
+
+// decode round 3 (nsys, T = 8 windows): up to 3 Q4I matrices on the same q8_1 input in one launch, a block's matrix
+// picked by its index (blk[m] <= blockIdx.x < blk[m + 1]); each row's operations are q4i_mmvq_subw_kernel's, so every
+// output is bitwise its separate launch.  The k and v projections of a QSA layer (512 rows each: 32 blocks, run one
+// after the other) and a GDN layer's qkv + z now share one wave.
+struct Q4iGroup {
+    const uint8_t* w[3];
+    float* y[3];
+    const float* sc[3];
+    int nsc[3];
+    int n_out[3];
+    int blk[4];
+};
+template<int NC, int K, int LANES>
+__global__ void __launch_bounds__(256) q4i_mmvq_subw_group_kernel(Q4iGroup g, size_t row_bytes, const block_q8_1* __restrict__ x, int n_in) {
+    const int b = (int) blockIdx.x;
+    const int m = b < g.blk[1] ? 0 : (b < g.blk[2] ? 1 : 2);
+    const int n_out = g.n_out[m];
+    const int t = threadIdx.x % LANES;
+    const int row0 = (b - g.blk[m]) * (256 / LANES) + threadIdx.x / LANES;
+    const bool valid = row0 < n_out;
+    const int row = valid ? row0 : n_out - 1;
+    const int xb = n_in / 32;
+    int off[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) off[c] = c * xb;
+    float v[NC];
+    row_dot_subw<99, NC, K, LANES>(g.w[m] + (size_t) row * row_bytes, x, off, t, v);
+    const float* scale = g.sc[m];
+    const float sc = scale == nullptr ? 1.0f : scale[g.nsc[m] == 1 ? 0 : row];
+    float* y = g.y[m];
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (valid && t == c) y[(size_t) c * n_out + row] = scale == nullptr ? v[c] : v[c] * sc;
+}
+
+template<int K, int LANES>
+void q4i_subw_group_launch(Q4iGroup g, int n, size_t rb, const block_q8_1* x, int n_in, int ncols, cudaStream_t s) {
+    g.blk[0] = 0;
+    for (int m = 0; m < 3; ++m) g.blk[m + 1] = g.blk[m] + (m < n ? (g.n_out[m] + 256 / LANES - 1) / (256 / LANES) : 0);
+    const dim3 grid((unsigned) g.blk[3]);
+    switch (ncols) {
+#define STRATA_Q4IG(N) case N: q4i_mmvq_subw_group_kernel<N, K, LANES><<<grid, 256, 0, s>>>(g, rb, x, n_in); break;
+        STRATA_Q4IG(1) STRATA_Q4IG(2) STRATA_Q4IG(3) STRATA_Q4IG(4) STRATA_Q4IG(5) STRATA_Q4IG(6) STRATA_Q4IG(7) STRATA_Q4IG(8)
+#undef STRATA_Q4IG
+    }
+}
+
 // Two Q4I matrices of the same shape on the same activations in one launch (blockIdx.y picks the matrix): each output
 // is q4i_mmvq_subw_kernel's, bit for bit (the shared expert's gate and up)
 template<int NC, int K, int LANES, int TB = 256>
@@ -2667,12 +2716,14 @@ __global__ void __launch_bounds__(TB) q4i_mmvq_subw_pair_kernel(const uint8_t* _
 #pragma unroll
     for (int c = 0; c < NC; ++c) off[c] = c * xb;
     float v[NC];
+
     row_dot_subw<99, NC, K, LANES>(w + (size_t) row * row_bytes, x, off, t, v);
     const float sc = scale == nullptr ? 1.0f : scale[n_scale == 1 ? 0 : row];
 #pragma unroll
     for (int c = 0; c < NC; ++c)
         if (valid && t == c) y[(size_t) c * n_out + row] = scale == nullptr ? v[c] : v[c] * sc;
 }
+
 
 template<int K, int LANES, int TB = 256>
 void q4i_subw_pair_launch(const uint8_t* w1, const uint8_t* w2, size_t rb, const block_q8_1* x, float* y1, float* y2, int n_in, int n_out,
@@ -5646,24 +5697,69 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     check("iq_mmvq");
 }
 
+bool iq_q4i_mmvq_subw_group(int n, const void* const* w, float* const* y, const int* n_out, const float* const* scale, const int* n_scale,
+                            const void* x_q8_1, int n_in, int ncols, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4I_SUBW"); return !(v && v[0] == '0'); }();
+    static const bool grp = [] { const char* v = std::getenv("STRATA_Q4I_GROUP"); return v && v[0] == '1'; }();   // opt-in: measured no gain
+    if (!on || !grp || g_old_kernels || n < 1 || n > 3 || ncols < 1 || ncols > 8 || n_in % Fmt<99>::qk != 0) return false;
+    if (std::getenv("STRATA_Q4I_DENSE_SUBW") && std::getenv("STRATA_Q4I_DENSE_SUBW")[0] == '0') return false;
+    Q4iGroup g{};
+    for (int m = 0; m < n; ++m) {
+        if (n_out[m] <= 0 || w[m] == nullptr) return false;
+        g.w[m] = (const uint8_t*) w[m]; g.y[m] = y[m]; g.sc[m] = scale[m]; g.nsc[m] = n_scale[m]; g.n_out[m] = n_out[m];
+    }
+    const size_t rb = iq_row_bytes(99, n_in);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    cudaStream_t s = (cudaStream_t) stream;
+    switch ((n_in / Fmt<99>::qk) * Fmt<99>::ipb) {
+        case 16: q4i_subw_group_launch<16, 8>(g, n, rb, X, n_in, ncols, s); break;
+        case 32: q4i_subw_group_launch<32, 16>(g, n, rb, X, n_in, ncols, s); break;
+        case 64: q4i_subw_group_launch<64, 16>(g, n, rb, X, n_in, ncols, s); break;
+        case 128: q4i_subw_group_launch<128, 32>(g, n, rb, X, n_in, ncols, s); break;
+        default: return false;
+    }
+    check("iq_q4i_mmvq_subw_group");
+    return true;
+}
+
+
 // this fork: the dense SUBW launch shape.  0 = LANES a row, 256 threads (before); 1 = 64 threads a block; 2 = twice the lanes a
 // row; 3 = both.  Every variant computes each row with the same sums in the same order (SUBW folds lanes in the warp's order).
 int g_q4i_subw_var = -1;   // -1: STRATA_Q4I_SUBW_VAR
 void iq_q4i_set_subw_variant(int v) { g_q4i_subw_var = v; }
-static int q4i_subw_var(int n_in, int n_out, int ncols) {
+// The one chooser of the dense SUBW launch shape (merge of batch 474c0a16e and decode ad272f4d8, logs/dec3/dense-merge.md):
+//   1. a forced variant (STRATA_Q4I_SUBW_VAR / iq_q4i_set_subw_variant) for every call;
+//   2. 5..8 columns (batch windows): batch's rule - twice the lanes for <= 4M weights, else 64-thread blocks;
+//   3. 1..4 columns (the solo window, MTP, plain decode): decode's rule (STRATA_Q4I_WIDE, default 1; =0 off) - twice the lanes
+//      when the launch (base LANES, 256 threads; `nb` matrices side by side: the pair is 2) has fewer blocks than 2x the SMs.
+//      ncu (Qwen4 512 x 2048, T = 8): 32 blocks, 16% occupancy, 83% long scoreboard; bench (q4i_dense_bench, 5090): 512 x 2048
+//      T1/4 2.41/4.36 -> 1.62/2.90 us, 2048 x 512 T4 2.66 -> 2.07, 4096 x 2048 T1/4 4.05/5.62 -> 3.38/4.91.
+// Every variant is bitwise the same (SUBW folds a lane's calls in the warp butterfly's order); variant 2 never exceeds K lanes.
+static int q4i_subw_var(int n_in, int n_out, int ncols, int lanes, int nb) {
     if (g_q4i_subw_var >= 0) return g_q4i_subw_var;
     static const int v = [] { const char* e = std::getenv("STRATA_Q4I_SUBW_VAR"); return e ? std::atoi(e) : -1; }();
     if (v >= 0) return v;
-    // default: only the batch windows' 5..8 columns (graph-timed at 8, 14001 MHz: 2048 x 512 6.29 -> 4.17 us, 512 x 2048 3.72 -> 2.65
-    // with twice the lanes; 2048 x 8192 11.28 -> 10.59, 4096 x 2048 9.65 -> 8.87, 2048 x 4096 7.24 -> 6.91 with 64-thread blocks)
-    if (ncols < 5) return 0;
-    return (int64_t) n_in * n_out <= 4 * 1024 * 1024 ? 2 : 1;
+    if (ncols >= 5) return (int64_t) n_in * n_out <= 4 * 1024 * 1024 ? 2 : 1;
+    static const bool wide = [] { const char* e = std::getenv("STRATA_Q4I_WIDE"); return !(e && e[0] == '0'); }();
+    if (!wide) return 0;
+    static int sms_dev[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); dev = -1; }
+    if (dev >= 0 && dev < 64 && sms_dev[dev] == 0) {
+        int s = 0;
+        if (cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { cudaGetLastError(); s = 1 << 20; }
+        sms_dev[dev] = strata::sms_of(s);   // STRATA_EMULATE_SMS (tests)
+    }
+    const int sms = dev >= 0 && dev < 64 ? sms_dev[dev] : 1 << 20;
+    const int blocks = nb * ((n_out + 256 / lanes - 1) / (256 / lanes));
+    return blocks < 2 * sms ? 2 : 0;
 }
-#define STRATA_Q4I_VAR_LAUNCH(FN, KK, LL, ...)                                                                        \
-    switch (q4i_subw_var(n_in, n_out, ncols)) {                                                                                         \
+#define STRATA_Q4I_LANES2(KK, LL) (LL * 2 > 32 ? 32 : (LL * 2 > KK ? KK : LL * 2))
+#define STRATA_Q4I_VAR_LAUNCH(FN, KK, LL, NB, ...)                                                                    \
+    switch (q4i_subw_var(n_in, n_out, ncols, LL, NB)) {                                                              \
         case 1: FN<KK, LL, 64>(__VA_ARGS__); break;                                                                   \
-        case 2: FN<KK, (LL * 2 > 32 ? 32 : LL * 2), 256>(__VA_ARGS__); break;                                        \
-        case 3: FN<KK, (LL * 2 > 32 ? 32 : LL * 2), 64>(__VA_ARGS__); break;                                         \
+        case 2: FN<KK, STRATA_Q4I_LANES2(KK, LL), 256>(__VA_ARGS__); break;                                           \
+        case 3: FN<KK, STRATA_Q4I_LANES2(KK, LL), 64>(__VA_ARGS__); break;                                            \
         default: FN<KK, LL, 256>(__VA_ARGS__); break;                                                                 \
     }
 
@@ -5677,10 +5773,10 @@ bool iq_q4i_mmvq_subw_pair(const void* w1, const void* w2, const void* x_q8_1, f
     cudaStream_t s = (cudaStream_t) stream;
     const auto *A = (const uint8_t*) w1, *B = (const uint8_t*) w2;
     switch ((n_in / Fmt<99>::qk) * Fmt<99>::ipb) {   // the same row layouts as iq_q4i_mmvq_subw
-        case 16: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 16, 8, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
-        case 32: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 32, 16, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
-        case 64: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 64, 16, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
-        case 128: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 128, 32, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
+        case 16: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 16, 8, 2, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
+        case 32: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 32, 16, 2, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
+        case 64: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 64, 16, 2, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
+        case 128: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 128, 32, 2, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
         default: return false;
     }
     check("iq_q4i_mmvq_subw_pair");
@@ -5700,10 +5796,11 @@ bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int
     const int K = (n_in / Fmt<99>::qk) * Fmt<99>::ipb;
     if (n_in % Fmt<99>::qk != 0) return false;
     switch (K) {
-        case 16: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 16, 8, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;    // n_in 512
-        case 32: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 32, 16, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;   // 1024
-        case 64: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 64, 16, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;   // 2048
-        case 128: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 128, 32, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;  // 4096
+
+        case 16: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 16, 8, 1, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;    // n_in 512
+        case 32: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 32, 16, 1, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;   // 1024
+        case 64: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 64, 16, 1, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;   // 2048
+        case 128: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 128, 32, 1, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;  // 4096
         default: return false;
     }
     check("iq_q4i_mmvq_subw");

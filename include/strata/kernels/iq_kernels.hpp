@@ -27,6 +27,11 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 /// A Q4I matrix's rows on sub-warps (n_in 512 / 1024 / 2048 / 4096, ncols 1..8) with its FP32 global (`scale`, 1 or n_out
 /// values; nullptr = none) applied as written: bitwise iq_mmvq + native_scale_rows.  false: not taken (shape, STRATA_Q4I_SUBW=0).
 bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale, void* stream);
+/// Up to 3 Q4I matrices on the same q8_1 input (n_in as above) in one launch, each output bitwise its iq_q4i_mmvq_subw call.
+/// false: nothing launched (shape, STRATA_Q4I_SUBW=0, STRATA_Q4I_GROUP=0).
+bool iq_q4i_mmvq_subw_group(int n, const void* const* w, float* const* y, const int* n_out, const float* const* scale, const int* n_scale,
+                            const void* x_q8_1, int n_in, int ncols, void* stream);
+
 /// Bench hook: the dense SUBW launch shape (0..3, -1 = STRATA_Q4I_SUBW_VAR).
 void iq_q4i_set_subw_variant(int v);
 /// Two same-shape Q4I matrices on the same activations in one launch, each output iq_q4i_mmvq_subw's bit for bit.
