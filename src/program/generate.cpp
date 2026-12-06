@@ -2637,6 +2637,11 @@ private:
 // A checkpoint is only valid while the positional cells below it still hold ITS tokens, so the serve loop keeps
 // just the checkpoints that are prefixes of the tokens the session holds now.
 using ImgKey = strata::core::ConversationImageKey;
+/// --batch with pictures: a picture prompt's positions shifted to make its decode cells the identity (GENI); =0 turns it off
+static bool mrope_batch_shift_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MROPE_BATCH_SHIFT"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
 using ConvCheckpoint = strata::core::ConversationCheckpoint;
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
@@ -6577,8 +6582,16 @@ int main(int argc, char** argv) {
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
+    int32_t* d_mrope_pf = nullptr;   // the picture prompt's own table (see below)
+    size_t mrope_pf_cap = 0;         // its size in int32
     std::vector<int32_t> mrope_host;
-    if (o.vision) {
+    // One GPU (this fork): NO device table - every kernel runs with the identity exactly as without --vision (no VRAM, the
+    // same graphs, the same bits for text).  A picture request's prompt is read with a table of its own, its cells only,
+    // allocated for that request and freed at the next text request (mrope_prompt_table_set around the read, this thread),
+    // its positions shifted so that its decode cells are the identity as well (GENI below).  A layer split, or
+    // STRATA_MROPE_BATCH_SHIFT=0 (a diagnostic), keeps the one shared table of every device as before.
+    const bool mrope_own = o.vision && split_devs.empty() && mrope_batch_shift_env();
+    if (o.vision && !mrope_own) {
         const int64_t cells = o.max_context + 64;
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
@@ -17459,7 +17472,7 @@ int main(int argc, char** argv) {
         strata_vit::EngineReader venc;
         if (!o.vision_gpu.empty()) {
             std::string verr;
-            const char* why = multi_gpu || !stages.empty() ? "a layer split" : peer.valid() ? "--peer-device" : o.batch > 0 ? "--batch slots" : nullptr;
+            const char* why = multi_gpu || !stages.empty() ? "a layer split" : peer.valid() ? "--peer-device" : nullptr;
             if (why != nullptr) std::fprintf(stderr, "strata serve: --vision-gpu is off: %s (the CPU reader reads pictures)\n", why);
             else if (!venc.open(o.vision_gpu, o.vision_max_tokens, o.vision_min_tokens, verr))
                 std::fprintf(stderr, "strata serve: --vision-gpu is off: %s\n", verr.c_str());
@@ -19197,8 +19210,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_VISION_GPU)
             if (line.rfind("VENC ", 0) == 0) {   // --vision-gpu (above): a picture, between requests
                 std::string verr;
-                if (batch_on()) verr = "VENC: not while batch slots are decoding";
-                else venc_command(line, verr);
+                // between two batch windows too: venc_command waits for the device, lends the cache's last slots and puts every
+                // expert back in its slot before it returns, so the slots decode on exactly the experts they had
+                venc_command(line, verr);
                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
                 std::fflush(stdout);
                 continue;
@@ -19726,10 +19740,24 @@ int main(int argc, char** argv) {
             }
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+            // one GPU: the picture prompt's own table (mrope_own above)
+            const bool mrope_pf_on = mrope_own && stages.empty();
+            auto mrope_pf_free = [&] {
+                if (d_mrope_pf == nullptr) return;
+                cudaDeviceSynchronize();
+                cudaFree(d_mrope_pf);
+                d_mrope_pf = nullptr;
+                mrope_pf_cap = 0;
+            };
+            if (mrope_pf_on && !geni && !mrope_identity) {   // a text request: no table at all, its VRAM back
+                mrope_pf_free();
+                mrope_identity = true;
+            }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
                 row_ptr.assign((size_t) n, nullptr);
+                if (mrope_pf_on) mrope_host.assign((size_t) (n + 1) * 3, 0);   // the prompt's cells (+ one) only
                 const int64_t cells = (int64_t) mrope_host.size() / 3;
                 auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
                     mrope_host[(size_t) c * 3] = (int32_t) t;
@@ -19790,12 +19818,35 @@ int main(int argc, char** argv) {
                     if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
+                    // --batch: every position + (n - p), the same for t, h and w (RoPE sees only differences, so the attention is
+                    // the same): the cells from n on are then the identity, which is what the slots' windows read.  The shift
+                    // is a property of the picture set; the conversation cache matches it with a key at cell 0, so a prefix
+                    // read with another shift (a text-only one: none) is never reused for this prompt.
+                    if (ve.empty() && mrope_pf_on && n > p) {
+                        const int32_t sh = (int32_t) (n - p);
+                        for (size_t q = 0; q < mrope_host.size(); ++q) mrope_host[q] += sh;
+                        const int64_t shv = sh;
+                        req_imgs.insert(req_imgs.begin(), ImgKey{0, fnv1a(&shv, sizeof shv, 0x6d726f70655f7368ull)});
+                    }
                 }
                 tr("positions built", (long long) img_rows.size());
                 cudaDeviceSynchronize();
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
                 auto upload_mrope = [&]() -> bool {
+                    if (mrope_pf_on) {
+                        if (mrope_pf_cap < mrope_host.size()) {
+                            mrope_pf_free();
+                            if (cudaMalloc(&d_mrope_pf, mrope_host.size() * sizeof(int32_t)) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                d_mrope_pf = nullptr;
+                                return false;
+                            }
+                            mrope_pf_cap = mrope_host.size();
+                        }
+                        return cudaMemcpy(d_mrope_pf, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice) == cudaSuccess;
+                    }
                     bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
                                          cudaMemcpyHostToDevice) == cudaSuccess;
                     for (auto& st : stages) {
@@ -19809,8 +19860,11 @@ int main(int argc, char** argv) {
                 if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
                 if (!ve.empty()) {
                     // leave the table as the identity so the next text request is untouched
-                    for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
-                    upload_mrope();
+                    if (mrope_pf_on) mrope_pf_free();
+                    else {
+                        for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
+                        upload_mrope();
+                    }
                     mrope_identity = true;
                     std::printf("ERR %s\n", ve.c_str());
                     std::fflush(stdout);
@@ -21521,7 +21575,11 @@ int main(int argc, char** argv) {
                         co_tried = true;
                         run_ok = co_run(q, r, e);
                     } else {
+                        // --batch, a picture request: its prompt reads its own positions (the windows keep the identity)
+                        const bool own_tab = d_mrope_pf != nullptr && stages.empty() && !mrope_identity;
+                        if (own_tab) strata::kernels::mrope_prompt_table_set(d_mrope_pf);
                         run_ok = sp.run(ids.data() + q, r - q, q, e);
+                        if (own_tab) strata::kernels::mrope_prompt_table_set(nullptr);
                     }
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
                         kva_floors.note(ids.data(), sp.kva_floor());

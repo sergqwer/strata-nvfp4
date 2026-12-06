@@ -189,7 +189,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             )
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration")
-@ModelBase.example("Qwen/Qwen3.8-Flash-Next")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")
+@ModelBase.example("Qwen/Qwen3.8-Flash-Next", "Qwen/Qwen4-35B-A3B")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
-    """The vision tower is an unmodified Qwen3-VL ViT."""
+    """The vision tower is an unmodified Qwen3-VL ViT (Qwen4-35B-A3B too: 27 x 1152, patch 16, merge 2, no deepstack, out 2048)."""

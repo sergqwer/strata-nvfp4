@@ -135,7 +135,12 @@ int mrope_dev() {
 }
 }  // namespace
 void mrope_table_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
-const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
+namespace { thread_local const int32_t* mrope_prompt_tab = nullptr; }   // --batch pictures: the prompt read's own table (this thread)
+void mrope_prompt_table_set(const int32_t* device_table) { mrope_prompt_tab = device_table; }
+const int32_t* mrope_table() {
+    if (const int32_t* p = mrope_prompt_tab) return p;
+    return mrope_tab[mrope_dev()].load(std::memory_order_relaxed);
+}
 namespace {
 // #280: the float64 angle table of each device, set at session init (before any graph is captured)
 struct RopeReg {

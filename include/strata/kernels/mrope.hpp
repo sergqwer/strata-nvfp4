@@ -26,6 +26,10 @@ namespace strata::kernels {
 /// The table of the CURRENT device (a layer split sets one per device; null = the identity).
 void mrope_table_set(const int32_t* device_table);
 const int32_t* mrope_table();
+/// --batch with pictures: the table a prompt read uses on THIS thread instead (nullptr: the device's table again).  The batch
+/// windows' graphs keep the device table, which stays the identity; the prompt of a picture request is read with its own
+/// positions shifted so that its decode cells are the identity too (generate.cpp, GENI).
+void mrope_prompt_table_set(const int32_t* device_table);
 
 /// #280 (upstream: opt-in, STRATA_ROPE_TABLE=1; on by default in this fork, =0 off): the rotation angles, 32 pairs of a 64-wide rotary slice, from the session's
 /// float64 table (build_rope_table, [max_pos][32] cos and sin in VRAM, the rope scaling inside) of the CURRENT
