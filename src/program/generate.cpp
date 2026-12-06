@@ -21521,6 +21521,14 @@ int main(int argc, char** argv) {
                     while (!done.load(std::memory_order_acquire)) {
                         if (step_ok && batch_on()) {
                             step_ok = batch_step();
+                            // STRATA_BATCH_CONC_GAP_US (test, default 0): a pause after each window while the prompt is read,
+                            // so the prompt's kernels take more of the GPU (shorter TTFT, slower slots meanwhile)
+                            static const int conc_gap_us = [] { const char* v = std::getenv("STRATA_BATCH_CONC_GAP_US"); return v ? std::max(0, std::atoi(v)) : 0; }();
+                            if (conc_gap_us > 0 && !done.load(std::memory_order_acquire)) {
+                                std::unique_lock<std::mutex> lk(in_mu);
+                                in_cv.wait_for(lk, std::chrono::microseconds(conc_gap_us),
+                                               [&] { return done.load(std::memory_order_acquire); });
+                            }
                         } else {
                             std::unique_lock<std::mutex> lk(in_mu);
                             in_cv.wait_for(lk, std::chrono::milliseconds(2),
