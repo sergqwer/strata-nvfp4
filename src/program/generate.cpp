@@ -18216,6 +18216,25 @@ int main(int argc, char** argv) {
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
+            // Diagnostics (this fork): STRATA_BATCH_DUMP=<prefix> writes each slot's first-row logits of its first
+            // STRATA_BATCH_DUMP_N (default 24) reply tokens to <prefix>.<prompt hash>.<produced>, so one prompt's windows can be
+            // compared between runs (alone vs together) whatever slot it ran in
+            {
+                static const char* bd = std::getenv("STRATA_BATCH_DUMP");
+                static const int bd_n = [] { const char* v = std::getenv("STRATA_BATCH_DUMP_N"); return v ? std::atoi(v) : 24; }();
+                for (int a = 0; bd != nullptr && a < A; ++a) {
+                    const BSlot& sl = bs[(size_t) active[a]];
+                    if (sl.produced >= bd_n) continue;
+                    uint64_t h = 1469598103934665603ull;
+                    for (size_t j = 0; j < sl.ids.size() && j < 256; ++j)   // (the prompt's first 256 tokens name it)
+                        h = (h ^ (uint64_t) (uint32_t) sl.ids[j]) * 1099511628211ull;
+                    std::vector<float> row((size_t) ver.vocab());
+                    char path[1024];
+                    std::snprintf(path, sizeof path, "%s.%016llx.s%d.%03lld", bd, (unsigned long long) h, active[a], (long long) sl.produced);
+                    std::FILE* f = ver.copy_logits(first[a], row.data()) ? std::fopen(path, "wb") : nullptr;
+                    if (f) { std::fwrite(row.data(), sizeof(float), row.size(), f); std::fclose(f); }
+                }
+            }
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
@@ -21479,6 +21498,7 @@ int main(int argc, char** argv) {
                 // first (bounded by the slot's context); if one cannot, the read is serial as before.
                 auto conc_kvg_ready = [&]() -> bool {
                     if (!kvg.on) return true;
+                    if (const char* ct = std::getenv("STRATA_CONC_TEST"); ct != nullptr && ct[0] == '2') return true;   // (diagnostic: no pre-grow, windows paused)
                     if (!batch_kv_elastic) return true;
                     for (int b = 0; b < (int) bs.size(); ++b) {
                         const BSlot& sl = bs[(size_t) b];
@@ -21518,8 +21538,10 @@ int main(int argc, char** argv) {
                     bool step_ok = true;
                     int64_t windows0 = bt_windows;
                     const auto tc = Clock::now();
+                    // STRATA_CONC_TEST=1 (diagnostic): the concurrent path with no window beside the read (the slots wait)
+                    static const bool conc_test_paused = [] { const char* v = std::getenv("STRATA_CONC_TEST"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
                     while (!done.load(std::memory_order_acquire)) {
-                        if (step_ok && batch_on()) {
+                        if (step_ok && batch_on() && !conc_test_paused) {
                             step_ok = batch_step();
                             // STRATA_BATCH_CONC_GAP_US (test, default 0): a pause after each window while the prompt is read,
                             // so the prompt's kernels take more of the GPU (shorter TTFT, slower slots meanwhile)
