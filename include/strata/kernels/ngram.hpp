@@ -222,6 +222,8 @@ public:
     /// available.  False when the table was not locked.  Used by the residency policy when the table's lock would leave the
     /// conversation cache no room (#4518).
     bool unlock();
+    /// How --ple-io ram loaded the table ("read unbuffered into large pages: ..." or "mapped + VirtualLock"); empty otherwise.
+    const std::string& load_note() const;
     uint64_t rows() const;
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed.  The residency policy in
     /// generate.cpp sizes the table with this before it decides to keep it in RAM.

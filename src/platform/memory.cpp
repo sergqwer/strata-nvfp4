@@ -10,6 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <vector>
 #pragma comment(lib, "advapi32.lib")
 #else
@@ -425,6 +429,18 @@ uint64_t total_physical_memory() {
 }
 
 PageFiles page_files() { return {}; }   // Windows' commit limit only
+
+bool read_unbuffered(const std::string&, uint64_t, void*, uint64_t, uint64_t, std::string& err, uint64_t, int, int) {
+    err = "read_unbuffered is Windows-only";
+    return false;
+}
+void* alloc_resident(uint64_t& bytes, bool& large, std::string& note) {
+    large = false;
+    note = "alloc_resident is Windows-only";
+    (void) bytes;
+    return nullptr;
+}
+void free_resident(void*) {}
 
 namespace {
 constexpr uint64_t kAdviseStep = 128ull << 10;
