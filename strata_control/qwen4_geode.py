@@ -63,8 +63,8 @@ DRAFTER = {
     "pack_sha256": "f168caf3e37613a2ac9c2e35fef6ff39ced9df0edd8aa6cdc226fc93a8e7420b",
 }
 
-TRAINED_CONTEXT = 262144
-MAX_CONTEXT = 524288                # the largest the fork offers (the tray runs it; the GGUF says 1048576)
+TRAINED_CONTEXT = 1048576           # Qwen4-35B-A3B was trained for 1,048,576 tokens (Qwen's card, the GGUF)
+MAX_CONTEXT = 524288                # the largest this fork offers (measured to 512K; 1M needs more VRAM than the experts can spare)
 MIN_CC = 75                         # RTX 20 (Turing): the engine's oldest code
 REFUSAL = {"file": "refusal/refusal.gguf", "scale": 0.625, "layers": (13, 32)}   # Geode's refusal mask (layers 13-32)
 

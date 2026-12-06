@@ -334,7 +334,6 @@ def prepare_qwen4(root: Path, uncensored: bool, check_only: bool = False, downlo
     except Q.Unsupported as exc:
         print(f"Qwen4-35B-A3B Geode q4i cannot run on this PC: {exc}.")
         return 2
-    print(Q.describe(hw, p))
     if not (root / Q.ENGINE).is_file():
         raise SystemExit(f"{Q.ENGINE} is missing: this bundle is older than 0.2.15-nvfp4.8 - run update.cmd first")
     rc = prepare(root, root / TABLE_QWEN4.name, download=download, check_only=check_only)
