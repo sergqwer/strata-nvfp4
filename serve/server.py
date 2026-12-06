@@ -6696,6 +6696,19 @@ class Service:
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
+        qwen4 = self.family == "qwen4"
+        if thinking and qwen4 and not self.reasoning_budget_configured:
+            # thinking fix: Qwen4's thinking has a ceiling by effort (qwen4_dialect.THINK_BUDGET).  Anthropic's budget_tokens
+            # (copied into reasoning_budget_tokens by the frontend) and answer_room only lower it; a request's own
+            # reasoning_budget_tokens / thinking_budget_tokens (0: none) and a configured one are kept as given.
+            th = (sampling or {}).get("thinking")
+            bt = th.get("budget_tokens") if isinstance(th, dict) else None
+            own = (sampling or {}).get("reasoning_budget_tokens")
+            own = (sampling or {}).get("thinking_budget_tokens") if own is None else own
+            if own is None or own == bt:
+                ceiling = qwen4_dialect.think_budget(sampling)
+                if not budget or budget > ceiling:
+                    budget = ceiling
         if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
             # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
@@ -6888,6 +6901,12 @@ class Service:
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
+                    # thinking fix (Qwen4): a stop id inside the thinking is sampled again with the stop ids banned for a few
+                    # tokens (stray: times so far; ban_next: the next pass is that short pass), and closed after
+                    # qwen4_dialect.STRAY_STOP_RETRIES (stray_close)
+                    stray, ban_next, stray_close = 0, False, False
+                    can_ban = (getattr(self.engine, "info", {}) or {}).get("logit_bias") == 1 and \
+                        getattr(self.engine, "split_engine", False) is not True
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
@@ -6899,8 +6918,17 @@ class Service:
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
-                        gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                        pass_max, short_pass, ban_next = max_new - n, ban_next, False
+                        if short_pass:              # thinking fix: the position after a dropped stray stop id, sampled again
+                            pass_max = min(qwen4_dialect.STRAY_STOP_BAN, pass_max)
+                            if can_ban:             # ... with the stop ids banned (merged into a copy of the client's bias)
+                                pass_sampling = dict(pass_sampling or {})
+                                bias = dict(bias_api.normalize(pass_sampling.get("logit_bias"),
+                                                               len(getattr(self.tok, "tokens", ())) or None))
+                                bias.update({int(t): -100.0 for t in self.stop_ids})
+                                pass_sampling["logit_bias"] = bias
+                        gen = self.engine.generate(prompt, pass_max, pass_sampling, cancel, embeddings=emb) if emb \
+                            else self.engine.generate(prompt, pass_max, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -6956,6 +6984,24 @@ class Service:
                                             finish = "stop"     # the client's stop string was that text
                                         else:
                                             relit = True
+                                        break
+                                    if (qwen4 and thinking and parser.state == "reasoning" and parser.buf != THINK_END
+                                            and not answered and n < max_new and not cancel.is_set()
+                                            and (stops is None or stops.hit is None)):
+                                        # thinking fix: Qwen4 wrote a stop id in the middle of its thinking (measured
+                                        # 2026-12-06: <|endoftext|> mid-word after 20-48K tokens of reasoning), which
+                                        # ended the reply with thinking only.  Drop it and sample the position again
+                                        # with the stop ids banned; after STRAY_STOP_RETRIES close the thinking.
+                                        n -= 1
+                                        if stray < qwen4_dialect.STRAY_STOP_RETRIES:
+                                            stray += 1
+                                            ban_next = True
+                                            print(f"[strata] the model wrote {self.tok.decode([t])}'s id inside its "
+                                                  f"thinking after {thinking_n} reasoning tokens: dropped, sampling "
+                                                  f"again{' with the stop ids banned' if can_ban else ''} "
+                                                  f"({stray} of {qwen4_dialect.STRAY_STOP_RETRIES})", flush=True)
+                                        else:
+                                            stray_close = True
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
@@ -7092,6 +7138,18 @@ class Service:
                             if not cancel.is_set():
                                 prompt = prompt + seg
                                 continue
+                        if ban_next and not cancel.is_set():
+                            prompt = prompt + seg       # thinking fix: on from before the dropped stop id
+                            continue
+                        ban_next = False
+                        if stray_close and not cancel.is_set() and not (wrap or opens):
+                            print(f"[strata] the model wrote a stop id inside its thinking "
+                                  f"{qwen4_dialect.STRAY_STOP_RETRIES + 1} times: closing the thinking", flush=True)
+                            wrap = True                 # the budget's wrap-up below: </think>, then the answer
+                        if (short_pass and not (wrap or opens) and finish != "stop" and not repeated and not looped
+                                and n < max_new and not cancel.is_set()):
+                            prompt = prompt + seg       # thinking fix: the short banned pass is over, on without the ban
+                            continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
@@ -7130,14 +7188,16 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            text = (qwen4_dialect.WRAP_UP if qwen4 else REASONING_WRAP_UP) + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
-                        if wrap:
+                        if wrap and stray_close:
+                            stray_close = False
+                        elif wrap:
                             print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
                                   flush=True)
                         for t in extra:

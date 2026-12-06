@@ -70,3 +70,38 @@ def thinking_enabled(kwargs: dict) -> bool:
     """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or `reasoning_effort='off'`."""
     kw = kwargs or {}
     return kw.get("enable_thinking") is not False and str(kw.get("reasoning_effort")).lower() != "off"
+
+
+# Thinking budget by effort (2026-12-06, the thinking fix).  Qwen4 at xhigh on a big build task drafted the whole program in its
+# reasoning for 20-48K tokens and then wrote a stop id mid-line, still inside <think>: Claude Code got a reply of thinking only
+# (end_turn, no text, no call) and asked again, five times.  Each client effort word gets a ceiling on the thinking; at it the
+# server closes the thinking (WRAP_UP) and the model goes on into the visible answer and its tool calls.  The template level
+# itself stays (max and xhigh -> xhigh): it is the model card's top level, and the budget, not a lower level, bounds it.
+THINK_BUDGET = {"low": 4096, "medium": 12288, "high": 12288, "xhigh": 24576, "max": 32768, "maximum": 32768}
+DEFAULT_THINK_BUDGET = THINK_BUDGET["high"]          # no effort word: the template's default level (high)
+#: the wrap-up at the budget: Qwen4 writes `</think>` as one token with the answer right after it (no blank line, as its history turns)
+WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>"
+#: a stop id written inside the thinking (no `</think>` yet, no answer) is dropped and the position sampled again with the stop ids
+#: banned for STRAY_STOP_BAN tokens, at most STRAY_STOP_RETRIES times a reply; after that the thinking is closed with WRAP_UP
+STRAY_STOP_RETRIES = 4
+STRAY_STOP_BAN = 16
+
+
+def effort_word(req) -> str | None:
+    """The client's effort word in a request (Anthropic output_config.effort, OpenAI reasoning_effort, Responses reasoning.effort,
+    chat_template_kwargs.reasoning_effort), lower case, or None."""
+    req = req if isinstance(req, dict) else {}
+    oc = req.get("output_config")
+    reasoning = req.get("reasoning")
+    ctk = req.get("chat_template_kwargs")
+    for v in (oc.get("effort") if isinstance(oc, dict) else None, req.get("reasoning_effort"),
+              reasoning.get("effort") if isinstance(reasoning, dict) else None,
+              ctk.get("reasoning_effort") if isinstance(ctk, dict) else None):
+        if isinstance(v, str) and v.strip():
+            return v.strip().lower()
+    return None
+
+
+def think_budget(req) -> int:
+    """The thinking ceiling for this request's effort word (THINK_BUDGET; an unknown or absent word: DEFAULT_THINK_BUDGET)."""
+    return THINK_BUDGET.get(effort_word(req) or "", DEFAULT_THINK_BUDGET)
