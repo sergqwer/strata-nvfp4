@@ -1716,6 +1716,11 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     `engine` is the engine program that will start (None: not known, the usual flags): an engine that only takes `--mtp DIR` for the vocabulary gets that
     (still without the MTP layer), and an engine without `--draft-fallback` gets no DFlash2 flag at all (the MTP, said in one line)."""
     args = [str(a) for a in cfg.get("args") or []]
+    if cfg.get("drafting_args") == "as_written":
+        # strata-nvfp4 (Qwen4 tray configs): the run config's own drafter flags start unchanged.  The table below is Flash-Next's: it reads a
+        # Qwen4-35B-A3B GGUF (same arch name, other sizes) as "family" and strips Qwen4's own DFlash2 pack and --draft auto.
+        drafter = _flag_value(args, "--draft") or ("mtp" if "--mtp" in args else "off")
+        return Decision("as_written", drafter)
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
     name = cfg.get("model_name")
