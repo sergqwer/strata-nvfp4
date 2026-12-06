@@ -4,6 +4,21 @@ Every release of Strata NVFP4, the newest first. Each version links to its GitHu
 changed in it; [docs/NVFP4.md](docs/NVFP4.md) has the measurements behind each one. Back to the
 [README](README.md); this page replaces its What's new list.
 
+## 0.2.15-nvfp4.9
+
+Released 2026-12-06: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.9).
+
+- **Qwen4: no more thinking-only turns (0.2.15-nvfp4.9).** Qwen4-35B-A3B sometimes sampled a stop token in the middle
+  of its thinking. The turn then ended with thinking and no answer, and Claude Code kept retrying ("no visible
+  output"). Now a stray stop token inside the thinking is dropped and sampled again, with stop tokens banned for 16
+  tokens. After 4 retries the server closes the thinking.
+- **Qwen4: thinking budget by effort.** low 4,096 tokens, medium and high 12,288, xhigh 24,576, max 32,768. This caps
+  Claude Code's `budget_tokens` and the 96,000 default. A request's own `reasoning_budget_tokens` or a value in the run
+  config still wins. When the budget runs out, the server closes the thinking with a short wrap-up line, and the model
+  goes on to the answer and its tool calls.
+- **Flash-Next unchanged;** the engines are the 0.2.15-nvfp4.8 binaries (only the server changed).
+- **Update:** close the server and run `update.cmd` (`UPDATE.bat` in a clone). No new model files.
+
 ## 0.2.15-nvfp4.8
 
 Released 2026-12-06: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.8).
