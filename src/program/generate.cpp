@@ -317,6 +317,12 @@ namespace nib = strata::core::nibble;
 #else
 [[maybe_unused]] constexpr bool kMmqBuilt = false;
 #endif
+// qwen4-load: the expert arena's buffered readers (a warm restart copies from the file cache); STRATA_ARENA_THREADS, default 12
+// (16.88 GiB warm: 6 readers 5.6 GiB/s, 12 8.4 GiB/s, 16 9.4 GiB/s but the dense load beside it 0.2 s slower)
+static int arena_read_threads() {
+    const char* v = std::getenv("STRATA_ARENA_THREADS");
+    return v != nullptr && *v ? std::clamp(std::atoi(v), 1, 32) : 12;
+}
 // Windows' WDDM driver model: native Windows, or WSL2 (its GPU goes through /dev/dxg to the Windows driver).  There,
 // pinning a large arena into two CUDA contexts leaves WDDM refusing every later allocation (the 5080 + 3090 rig);
 // a Linux driver has no such limit (#253: the 8 GiB cap cost a 4090 + 3060 split 3x of its prompt speed).
@@ -6378,10 +6384,105 @@ int main(int argc, char** argv) {
         strata::core::pin_reserve_take();   // upstream's pinned-memory headroom, handed back after the join
         arena_thread = std::thread([&, pin_limit, arena_dev] {
             cudaSetDevice(arena_dev);
-            arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, arena_err, pin_limit,
+            arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, arena_read_threads(), arena_err, pin_limit,
                                       o.shared_expert_arena);
         });
     }
+    // qwen4-load: the PLE table opens on its own thread beside the dense weights - its --ple-io ram read is disk-bound, the
+    // dense load is not - and is joined where it used to open.  STRATA_PLE_OPEN_SYNC=1 opens it in place as before.
+    strata::kernels::PleTable ple_table;
+    bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
+    strata::kernels::PleIoOptions pio;
+    bool ple_auto_ram = false;
+    auto tpl = Clock::now();
+    std::string ple_open_err;
+    int ple_open_rc = 0;
+    auto ple_open_fn = [&]() -> int {
+        pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
+        pio.lock = o.ple_io == "ram";
+        tpl = Clock::now();
+        pio.max_inflight = (uint32_t) o.ple_inflight;
+        pio.cache_rows = (uint64_t) o.ple_row_cache;
+        pio.io_thread = !o.ple_sync_submit;
+        // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
+        // reads 50-150 ms after ~250 ms without a command.  STRATA_SSD_KEEPALIVE = ms without a read before one
+        // page is read anyway (default 100, 0 = off), STRATA_SSD_KEEPALIVE_WINDOW = seconds after the last row
+        // request that this goes on (default 60; then the SSD may sleep until the next request).
+        {
+            const char* ka = std::getenv("STRATA_SSD_KEEPALIVE");
+            const char* kw = std::getenv("STRATA_SSD_KEEPALIVE_WINDOW");
+            pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
+            pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
+            if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
+        }
+        if (!ple_table.open(o.ple_gguf, ple_open_err, pio)) {
+            return 1;
+        }
+        // 0.2.7 (R9700 measurement): keep the table resident in RAM when the PC can afford it.  The rows of a
+        // prompt token are random 90 B reads in a 28.8 GB table, so even a cached direct read pays ~100 us a
+        // token and a mapped read pays a minor fault a row.  Measured on p620 (R9700, IQ3_S, 8K prompt, 24576
+        // expert pairs of which 13207 resident): PLE block 845 ms direct / 451 ms mmap / 132 ms resident,
+        // prompt 2125 / 2368 / 2611 tok/s, and the answer md5 was identical in all three.  The RAM cost is the
+        // table itself; the policy needs 8 GiB of headroom on top of it (available_host_bytes accounts for
+        // cgroups and --memory-limit-mib), an explicit --ple-io always wins, and STRATA_PLE_AUTO_RAM=0 turns it off.
+        // The expert arena is filled AFTER this point and wants its own RAM (51 GiB for IQ3_S), so the table is admitted
+        // only when RAM holds table + arena + headroom (strata/core/ple_residency.hpp).  Measured on the 64 GB RTX 5070 PC
+        // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
+        // died with error 1453 (ERROR_WORKING_SET_QUOTA).
+        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
+            const strata::kernels::PleIoOptions direct_pio = pio;
+            const char* auto_ram = std::getenv("STRATA_PLE_AUTO_RAM");
+            bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
+#if defined(__APPLE__)
+            // Not on the Mac unless asked (STRATA_PLE_AUTO_RAM=1): unified memory with the experts mapped from the file cache.  M5 Max,
+            // IQ3_S, 3 interleaved pairs: with the 26.8 GiB table locked, a cold 4K prompt after decode work is 10.6% slower (-10.7 -10.6
+            // -10.0) than the same build with direct reads, the footprint is 42 GB against 15 and free memory dips to 19 GB against 46;
+            // decode is the same (+0.2..0.6% median, inside the spread).  The Mac had direct reads until sample_host_memory learned
+            // to read macOS RAM (the conversation cache fix), which let this policy fire there.
+            if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
+#endif
+            const uint64_t need = ple_table.table_bytes();
+            const auto available = strata::core::available_host_bytes();
+            uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
+            {
+                const auto& elay = strata::kernels::cpu::expert_layout();
+                for (int64_t l = 0; l < elay.n_layers; ++l)
+                    experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
+            }
+            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+                ple_table.close();
+                pio.mode = strata::kernels::PleIo::Mmap;
+                pio.lock = true;
+                pio.keepalive_ms = 0;
+                std::string ram_err;
+                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                    ple_auto_ram = true;
+                    ple_lock_by_policy = ple_table.locked();
+                    std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
+                                         "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
+                                         "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
+                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                 (double) *available / (1ull << 30));
+                } else {
+                    // Back to what was asked for; a table that cannot be mapped must not stop the engine.
+                    std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
+                                 ram_err.c_str());
+                    pio = direct_pio;
+                    if (!ple_table.open(o.ple_gguf, ple_open_err, pio)) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        return 0;
+    };
+    std::thread ple_thread;
+    struct PleJoiner {
+        std::thread& t;
+        ~PleJoiner() { if (t.joinable()) t.join(); }   // an early return must not leave it running
+    } ple_joiner{ple_thread};
+    if (!o.ple_gguf.empty() && std::getenv("STRATA_PLE_OPEN_SYNC") == nullptr)
+        ple_thread = std::thread([&] { ple_open_rc = ple_open_fn(); });
     strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
         if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
@@ -6590,92 +6691,16 @@ int main(int argc, char** argv) {
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         return true;
     };
-    strata::kernels::PleTable ple_table;
-    bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
     std::function<bool()> ple_probe_later;   // this fork: the PLE probe after the expert arena's thread (see the probe)
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
-        strata::kernels::PleIoOptions pio;
-        pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
-        pio.lock = o.ple_io == "ram";
-        const auto tpl = Clock::now();
-        pio.max_inflight = (uint32_t) o.ple_inflight;
-        pio.cache_rows = (uint64_t) o.ple_row_cache;
-        pio.io_thread = !o.ple_sync_submit;
-        // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
-        // reads 50-150 ms after ~250 ms without a command.  STRATA_SSD_KEEPALIVE = ms without a read before one
-        // page is read anyway (default 100, 0 = off), STRATA_SSD_KEEPALIVE_WINDOW = seconds after the last row
-        // request that this goes on (default 60; then the SSD may sleep until the next request).
-        {
-            const char* ka = std::getenv("STRATA_SSD_KEEPALIVE");
-            const char* kw = std::getenv("STRATA_SSD_KEEPALIVE_WINDOW");
-            pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
-            pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
-            if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
-        }
-        if (!ple_table.open(o.ple_gguf, err, pio)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        if (ple_thread.joinable()) ple_thread.join();
+        else ple_open_rc = ple_open_fn();
+        if (ple_open_rc != 0) {
+            std::fprintf(stderr, "strata generate: %s\n", ple_open_err.c_str());
             return 1;
-        }
-        // 0.2.7 (R9700 measurement): keep the table resident in RAM when the PC can afford it.  The rows of a
-        // prompt token are random 90 B reads in a 28.8 GB table, so even a cached direct read pays ~100 us a
-        // token and a mapped read pays a minor fault a row.  Measured on p620 (R9700, IQ3_S, 8K prompt, 24576
-        // expert pairs of which 13207 resident): PLE block 845 ms direct / 451 ms mmap / 132 ms resident,
-        // prompt 2125 / 2368 / 2611 tok/s, and the answer md5 was identical in all three.  The RAM cost is the
-        // table itself; the policy needs 8 GiB of headroom on top of it (available_host_bytes accounts for
-        // cgroups and --memory-limit-mib), an explicit --ple-io always wins, and STRATA_PLE_AUTO_RAM=0 turns it off.
-        // The expert arena is filled AFTER this point and wants its own RAM (51 GiB for IQ3_S), so the table is admitted
-        // only when RAM holds table + arena + headroom (strata/core/ple_residency.hpp).  Measured on the 64 GB RTX 5070 PC
-        // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
-        // died with error 1453 (ERROR_WORKING_SET_QUOTA).
-        bool ple_auto_ram = false;
-        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
-            const strata::kernels::PleIoOptions direct_pio = pio;
-            const char* auto_ram = std::getenv("STRATA_PLE_AUTO_RAM");
-            bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
-#if defined(__APPLE__)
-            // Not on the Mac unless asked (STRATA_PLE_AUTO_RAM=1): unified memory with the experts mapped from the file cache.  M5 Max,
-            // IQ3_S, 3 interleaved pairs: with the 26.8 GiB table locked, a cold 4K prompt after decode work is 10.6% slower (-10.7 -10.6
-            // -10.0) than the same build with direct reads, the footprint is 42 GB against 15 and free memory dips to 19 GB against 46;
-            // decode is the same (+0.2..0.6% median, inside the spread).  The Mac had direct reads until sample_host_memory learned
-            // to read macOS RAM (the conversation cache fix), which let this policy fire there.
-            if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
-#endif
-            const uint64_t need = ple_table.table_bytes();
-            const auto available = strata::core::available_host_bytes();
-            uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
-            {
-                const auto& elay = strata::kernels::cpu::expert_layout();
-                for (int64_t l = 0; l < elay.n_layers; ++l)
-                    experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
-            }
-            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
-                ple_table.close();
-                pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = true;
-                pio.keepalive_ms = 0;
-                std::string ram_err;
-                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
-                    ple_auto_ram = true;
-                    ple_lock_by_policy = ple_table.locked();
-                    std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
-                                         "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
-                                         "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
-                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
-                                 (double) *available / (1ull << 30));
-                } else {
-                    // Back to what was asked for; a table that cannot be mapped must not stop the engine.
-                    std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
-                                 ram_err.c_str());
-                    pio = direct_pio;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                        return 1;
-                    }
-                }
-            }
         }
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
@@ -6742,10 +6767,11 @@ int main(int argc, char** argv) {
         // the memory guard credits the process's own mapped file pages back only when they are not locked (conversation_memory.hpp)
         strata::core::set_locked_own_file_bytes(ple_table.locked() ? ple_table.table_bytes() : 0);
         if (pio.lock)
-            std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s\n",
+            std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s%s%s\n",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                          ple_auto_ram ? "--ple-io ram chosen by the residency policy" : "--ple-io ram",
-                         std::chrono::duration<double>(Clock::now() - tpl).count());
+                         std::chrono::duration<double>(Clock::now() - tpl).count(),
+                         ple_table.load_note().empty() ? "" : "; ", ple_table.load_note().c_str());
         if (pio.keepalive_ms > 0)
             std::fprintf(stderr, "strata generate: the SSD is kept awake while rows are read: one page of the table after "
                                  "%.0f ms without a read, until %.0f s after the last request "
@@ -9274,7 +9300,7 @@ int main(int argc, char** argv) {
                                      "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
                              (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
                              (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
-            arena_ok_now = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, arena_cap_bytes,
+            arena_ok_now = arena_src.open(o.pack, g.n_layers, g.n_expert, arena_read_threads(), err, arena_cap_bytes,
                                           o.shared_expert_arena);
         }
         strata::core::pin_note_arena(arena_src.pinned_arena_bytes());

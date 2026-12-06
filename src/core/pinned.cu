@@ -1618,6 +1618,29 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
     }
     if (threads < 1) threads = 1;
     const auto t0 = std::chrono::steady_clock::now();
+    // qwen4-load: a contiguous arena with no per-layer registration ahead of the readers is one region: overlapped
+    // reads on a completion port, 32 x 8 MiB in flight (platform::read_unbuffered), instead of one synchronous read per
+    // thread.  STRATA_ARENA_IOCP=0 keeps the threads.
+    {
+        bool contiguous = ready == nullptr && !layer_off.empty();
+        for (size_t L = 1; contiguous && L < layer_off.size(); ++L)
+            contiguous = layer_off[L] == layer_off[L - 1] + layer_bytes[L - 1];
+        const char* iocp = std::getenv("STRATA_ARENA_IOCP");
+        if (contiguous && !(iocp != nullptr && iocp[0] == '0')) {
+            std::string e;
+            const uint64_t lo = layer_off.front();
+            st.layers = layer_off.size();
+            if (!strata::platform::read_unbuffered(path, lo, dst + lo, bytes, bytes, e)) {
+                st.seconds = -1.0;
+                st.error = e;
+                return st;
+            }
+            st.ok = true;
+            st.bytes = bytes;
+            st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return st;
+        }
+    }
     std::atomic<size_t> next{0};
     std::mutex err_mu;
     std::string err;
@@ -1735,6 +1758,17 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
                       (double) avail / (1ull << 30), (double) arena_bytes / (1ull << 30), (double) need / (1ull << 30),
                       keepable ? "can" : "cannot");
     why = msg;
+    // qwen4-load: the arena (cache_counts) of a cold file is read unbuffered even when the cache could keep it: the drive is
+    // read anyway, the overlapped unbuffered reads keep its queue full (5.6 GiB/s beside the PLE table's 8.5 GiB/s read on
+    // the 9100 PRO, against 4.06 GiB/s through the cache cold) and 17 GiB of file cache stay free.  A warm file keeps the
+    // cached reads (hits are as fast).  STRATA_ARENA_COLD_UNBUFFERED=0 restores the old rule.
+    if (cache_counts && n > 0 && !cached) {
+        const char* cu = std::getenv("STRATA_ARENA_COLD_UNBUFFERED");
+        if (!(cu != nullptr && cu[0] == '0')) {
+            why += "; cold: unbuffered";
+            return true;
+        }
+    }
     return (!cached || !cache_counts) && !keepable;
 #else
     (void) files; (void) arena_bytes; (void) cache_counts; (void) read_bytes;
