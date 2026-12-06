@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
+#include <vector>
+#include <algorithm>
 
 namespace strata::kernels {
 namespace {
@@ -667,6 +669,50 @@ bool launch_tile(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 
 }  // namespace
 
+namespace {
+// STRATA_TA_DUMP=<file> STRATA_TA_DUMP_CALL=<n>: the n-th int8 call's inputs (shapes, q, ids, steps, page table and the
+// pages it reaches) written to <file> for bench/qsa_tile_attn_bench.cpp (ncu outside the engine); off by default
+void ta_dump(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+             const QsaShapes& s, int64_t n_q, cudaStream_t st) {
+    static const char* path = std::getenv("STRATA_TA_DUMP");
+    static const int at = [] { const char* v = std::getenv("STRATA_TA_DUMP_CALL"); return v ? std::atoi(v) : 0; }();
+    static int calls = 0;
+    if (path == nullptr || calls++ != at) return;
+    cudaStreamSynchronize(st);
+    std::vector<int32_t> hs((size_t) n_q * kStepCount);
+    cudaMemcpy(hs.data(), steps, hs.size() * 4, cudaMemcpyDeviceToHost);
+    int64_t nkv = 0;
+    for (int64_t i = 0; i < n_q; ++i) nkv = std::max<int64_t>(nkv, hs[(size_t) i * kStepCount + kStepNKv]);
+    const int64_t npt = (nkv + s.page_size - 1) / s.page_size;
+    std::vector<int32_t> pt((size_t) npt);
+    cudaMemcpy(pt.data(), pools.page_table, pt.size() * 4, cudaMemcpyDeviceToHost);
+    int32_t pmax = 0;
+    for (int32_t v : pt) pmax = std::max(pmax, v);
+    const size_t page_b = (size_t) s.n_head_kv * s.page_size * s.head_dim, page_s = (size_t) s.n_head_kv * s.page_size * (s.head_dim / 64);
+    FILE* f = std::fopen(path, "wb");
+    if (f == nullptr) return;
+    const int64_t hdr[8] = {n_q, cap, s.n_head, s.n_head_kv, s.head_dim, s.page_size, npt, (int64_t) pmax + 1};
+    std::fwrite(hdr, sizeof hdr, 1, f);
+    auto put = [&](const void* d, size_t bytes) {
+        std::vector<char> h(bytes);
+        cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost);
+        std::fwrite(h.data(), 1, bytes, f);
+    };
+    put(q, (size_t) n_q * s.n_head * s.head_dim * 4);
+    put(ids, (size_t) n_q * cap * 4);
+    std::fwrite(hs.data(), 4, hs.size(), f);
+    std::fwrite(pt.data(), 4, pt.size(), f);
+    const size_t np = (size_t) pmax + 1;
+    put(pools.k_q, np * page_b);
+    put(pools.v_q, np * page_b);
+    put(pools.k_scale, np * page_s * 2);
+    put(pools.v_scale, np * page_s * 2);
+    std::fclose(f);
+    std::fprintf(stderr, "qsa_tile_attn: call %d dumped to %s (n_q %lld, n_kv %lld, %zu pages)\n", at, path, (long long) n_q,
+                 (long long) nkv, np);
+}
+}  // namespace
+
 bool qsa_tile_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                    const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (!kTileGeom) return false;
@@ -692,6 +738,7 @@ bool qsa_tile_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids
         cc[dev] = major > 0 ? strata::cc_major_of(major) : -1;   // STRATA_EMULATE_CC counts (sm_75: qsa_prompt_attn)
     }
     if (cc[dev] < 8) return false;
+    if (i8) ta_dump(q, pools, ids, steps, cap, s, n_q, (cudaStream_t) stream);
     if (i8 && i8m_mode() != 0) {
         const cudaStream_t cs = (cudaStream_t) stream;
         const int pp = i8m_planes(), tq = i8m_tq();
