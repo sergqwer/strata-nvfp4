@@ -140,25 +140,27 @@ def plan(hw: Hardware) -> Plan:
         raise Unsupported(f"{hw.ram_gib:.0f} GB of RAM is installed; this model needs 32 GB or more (the experts the card "
                           "does not hold, 18 GB in all, wait in RAM)")
     notes: list[str] = []
+    # The engine decides the RAM mode itself (0.2.15-nvfp4.8): every expert in RAM where they fit with 16 GiB beside them
+    # (a 48 GB PC and up), else its low-RAM mode (the experts the card does not hold pinned in RAM, 10 GiB left free).
+    # With 60 GB or more the K/V also streams from pinned RAM (32,768 positions a layer stay on the card), so every card
+    # takes the full context; with less the whole K/V stays on the card and the context follows the card.  Pictures are
+    # read on the GPU (in borrowed expert slots) except in the low-RAM mode, where the CPU reader reads them, smaller.
     if gib >= 30:                   # RTX 5090: every expert in VRAM, DFlash2 drafting measured fastest, big prompt chunks
         p = Plan(MAX_CONTEXT, "dflash2", 8, 16384, 700)
     elif gib >= 20:                 # RTX 3090 / 4090: not measured with DFlash2; the MTP as on the smaller cards
         p = Plan(MAX_CONTEXT, "mtp", 3, 16384, 700)
-    elif gib >= 14:                 # 16 GB cards
+    else:                           # 6-16 GB cards (an RTX 4060 Laptop 8 GB measured MTP 2 drafts fastest)
         p = Plan(MAX_CONTEXT, "mtp", 2, 4096, 700)
-    elif gib >= 10:                 # 12 GB cards
-        p = Plan(MAX_CONTEXT, "mtp", 2, 4096, 700)
-    elif gib >= 7:                  # 8 GB cards (measured on an RTX 4060 Laptop: 524288 leaves no room for the cache)
-        p = Plan(262144, "mtp", 2, 4096, 700)
-    else:                           # 6 GB cards
-        p = Plan(131072, "mtp", 2, 4096, 700)
-    if gib < 10:                    # 6 / 8 GB: a 4096-token picture finds no 1.1 GiB of free slots (the CPU reader is slow)
+    ram = hw.ram_gib or 128.0
+    if ram < 60:                    # no KV streaming: the K/V of the whole context on the card
+        if gib < 7:                 # 6 GB: the K/V of 131,072 tokens (1.5 GiB) leaves the experts' minimum cache
+            p.context = 131072
+        elif gib < 10:              # 8 GB (measured on the RTX 4060 Laptop: 524,288 left no room for the cache)
+            p.context = 262144
+    if ram < 36:                    # the engine's low-RAM mode: pictures on the CPU reader
         p.image_max_tokens, p.image_min_tokens = 1024, 512
-    elif gib < 14:                  # 12 GB
-        p.image_max_tokens, p.image_min_tokens = 2048, 1024
-    if hw.ram_gib and hw.ram_gib < 48:
-        notes.append("with less than 48 GB of RAM the n-gram table (20 GB) is read from the SSD as needed, not kept in RAM: "
-                     "keep the model on an NVMe drive")
+        notes.append("with less than 36 GB of RAM the engine keeps only the experts the card does not hold in RAM, the n-gram "
+                     "table is read from the SSD and pictures are read on the CPU: keep the model on an NVMe drive")
     if p.context > TRAINED_CONTEXT:
         notes.append(f"context {p.context:,} tokens: past the {TRAINED_CONTEXT:,} the model was trained on, as the GGUF allows")
     p.notes = notes

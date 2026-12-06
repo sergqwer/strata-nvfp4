@@ -4858,8 +4858,15 @@ int main(int argc, char** argv) {
         std::error_code fec;
         const uint64_t experts = o.pack.empty() ? 0 : (uint64_t) std::filesystem::file_size(o.pack + "/experts.bin", fec);
         const uint64_t ex = fec ? 0 : experts;   // a GGUF pack without experts.bin: the 92 GiB rule alone
-        const bool by_size = o.low_ram == -1 && strata::platform::low_ram_by_size(installed, ex);
-        if (o.low_ram == 1 || (o.low_ram == -1 && strata::platform::low_ram_auto(installed, ex))) {
+        // strata-nvfp4 0.2.15-nvfp4.8: the 92 GiB rule is Flash-Next's (63 GiB of experts).  A shape build (Qwen4-35B-A3B,
+        // 18 GiB of experts) goes low-RAM only by size - when its experts and 16 GiB beside them do not fit - and keeps
+        // the arena on a 48-64 GB PC: there the low-RAM mode cost the GPU picture reader, KV streaming and most of the
+        // expert cache (RTX 4060 Laptop, 64 GB: 453 instead of 1891 slots, ~70 instead of ~110 tok/s, 512K did not start)
+        static constexpr bool kFlashNextRam = strata::core::kCompiledGeometry.n_embd == 2560;
+        const bool shape_low = !kFlashNextRam && installed > 0 && ex > 0 &&
+                               installed < ex + (strata::platform::kLowRamBesideGib << 30);
+        const bool by_size = o.low_ram == -1 && (kFlashNextRam ? strata::platform::low_ram_by_size(installed, ex) : shape_low);
+        if (o.low_ram == 1 || (o.low_ram == -1 && (kFlashNextRam ? strata::platform::low_ram_auto(installed, ex) : shape_low))) {
             o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.low_ram_on = true;
             o.resident_headroom = (by_size ? strata::platform::kLowRamBySizeHeadroomGib : 6ull) << 30;   // left to
                                                                        // Windows and the rest of the engine's host memory
@@ -5690,6 +5697,8 @@ int main(int argc, char** argv) {
         // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
         std::string gguf_rope_type;
         double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+        double gguf_ctx_len = 0;   // strata-nvfp4: <arch>.context_length, the trained context the warning below names
+                                   // when the file has no rope.scaling.original_context_length (Qwen4-35B-A3B: 1048576)
         if (!o.native_preset.empty()) {
             // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
             // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
@@ -5712,6 +5721,7 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                if (const strata::MetaValue* v = model_gguf.get(p + "context_length")) gguf_ctx_len = v->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
                 {
@@ -5772,7 +5782,9 @@ int main(int argc, char** argv) {
             const bool knobs = o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0 ||
                                o.yarn_attn_factor != 1.0;
             const double base = rope_cfg.freq_base;
-            const double trained = rope_cfg.orig_ctx;   // the model's (or --yarn-orig-ctx), before the reset
+            const double trained = (o.yarn_orig_ctx <= 0 && gguf_rope_orig_ctx < 1 && gguf_ctx_len >= 1)
+                                       ? gguf_ctx_len           // the file's own trained context (warning only)
+                                       : rope_cfg.orig_ctx;     // the model's (or --yarn-orig-ctx), before the reset
             rope_cfg = strata::kernels::RopeScaling{};
             rope_cfg.freq_base = base;
             if (knobs)
@@ -6476,7 +6488,17 @@ int main(int argc, char** argv) {
                 for (int64_t l = 0; l < elay.n_layers; ++l)
                     experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
             }
-            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+            // strata-nvfp4 0.2.15-nvfp4.8: a shape build (Qwen4) leaves Windows 10 GiB beside the table, the arena and the K/V
+            // that KV streaming will keep in pinned RAM (a context of 131072 or more); Flash-Next keeps its 8 GiB
+            uint64_t ple_headroom = 8ull << 30;
+            if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
+                const auto& cg = strata::core::kCompiledGeometry;
+                const uint64_t host_kv = o.max_context >= 131072
+                    ? (uint64_t) o.max_context * (uint64_t) cg.n_qsa_layers() * ((uint64_t) cg.n_head_kv * (uint64_t) cg.head_dim * 2u + 64u)
+                    : 0;
+                ple_headroom = (10ull << 30) + host_kv;
+            }
+            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, ple_headroom)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = true;
