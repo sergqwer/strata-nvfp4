@@ -21428,9 +21428,27 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
+                // With the elastic K/V (kvg) the windows must not grow a slot's K/V while the reader runs (a growth
+                // takes cache slots and syncs the device): every decoding slot gets the cells of its whole reply
+                // first (bounded by the slot's context); if one cannot, the read is serial as before.
+                auto conc_kvg_ready = [&]() -> bool {
+                    if (!kvg.on) return true;
+                    if (!batch_kv_elastic) return true;
+                    for (int b = 0; b < (int) bs.size(); ++b) {
+                        const BSlot& sl = bs[(size_t) b];
+                        if (!sl.active) continue;
+                        const int64_t need = (int64_t) sl.ids.size() + std::max<int64_t>(0, sl.max_new - sl.produced) + 64;
+                        std::string ke;
+                        if (!slot_kv_fit(b, need, false, ke)) {
+                            std::fprintf(stderr, "strata batch: the concurrent read is serial (slot %d's K/V: %s)\n", b, ke.c_str());
+                            return false;
+                        }
+                    }
+                    return true;
+                };
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
-                        !req_imgs.empty() || kvg.on)
+                        !req_imgs.empty() || (kvg.on && !conc_kvg_ready()))
                         return run(q, r);
                     std::atomic<bool> done{false};
                     bool read_ok = false;
