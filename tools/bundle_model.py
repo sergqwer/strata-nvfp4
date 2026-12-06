@@ -23,6 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLE = ROOT / "model-files.json"
+TABLE_QWEN4 = ROOT / "model-files-qwen4.json"          # strata-nvfp4 0.2.15-nvfp4.8: Qwen4-35B-A3B Geode q4i
 FAMILY = "qwen-nvfp4-gptq"
 MODEL_DIR = "models/qwen-nvfp4-gptq"
 CONFIG = "config/strata-qwen-nvfp4-gptq.json"
@@ -143,6 +144,7 @@ def fetch_one(f: dict, root: Path, download) -> Path:
 
 
 def prepare(root: Path = ROOT, table: Path = TABLE, download=None, check_only: bool = False) -> int:
+    """Download every file of one table (model-files.json: Flash-Next, model-files-qwen4.json: Qwen4) into root."""
     t = load(table)
     todo = [f for f in t["files"] if not done(root / f["dir"] / f["path"], f["size"], f["sha256"])]
     have = len(t["files"]) - len(todo)
@@ -196,16 +198,193 @@ def write_table(out: Path) -> None:
     print(f"wrote {out}: {len(rows)} files, {sum(x['size'] for x in rows) / 1e9:.1f} GB")
 
 
+def write_table_qwen4(out: Path) -> None:
+    """The maintainer: model-files-qwen4.json from strata_control/qwen4_geode.py (REPO at REVISION, FILES)."""
+    sys.path.insert(0, str(ROOT))
+    from strata_control import qwen4_geode as Q
+    if not Q.REVISION:
+        raise SystemExit("strata_control/qwen4_geode.py: REVISION is empty - upload the files first and pin the commit")
+    rows = [{"repo": Q.REPO, "revision": Q.REVISION, "path": path, "size": size, "sha256": sha, "dir": Q.MODEL_DIR}
+            for path, (size, sha) in Q.FILES.items()]
+    table = {"family": Q.FAMILY, "title": Q.TITLE,
+             "note": "tools/bundle_model.py --write-qwen4 from strata_control/qwen4_geode.py: do not edit by hand", "files": rows}
+    out.write_text(json.dumps(table, indent=1) + "\n", encoding="utf-8")
+    print(f"wrote {out}: {len(rows)} files, {sum(x['size'] for x in rows) / 1e9:.1f} GB")
+
+
+# ---------------------------------------------------------------- strata-nvfp4 0.2.15-nvfp4.8: which model
+MODELS = {   # the menu: key -> (title, what it needs)
+    "flash-next": ("Qwen3.8-Flash-Next 125B, NVFP4 GPTQ (text + pictures)",
+                   "130 GB download; RTX 20-50 with 12 GB of VRAM or more, 64 GB of RAM or more"),
+    "qwen4": ("Qwen4-35B-A3B, Geode q4i",
+              "44 GB download; RTX 20-50 with 6 GB of VRAM or more, 32 GB of RAM or more"),
+    "qwen4-uncensored": ("Qwen4-35B-A3B, Geode q4i, uncensored (Geode's refusal mask on by default)",
+                         "the same files as Qwen4-35B-A3B Geode q4i"),
+}
+ALIASES = {"flashnext": "flash-next", "qwen-nvfp4-gptq": "flash-next", "fn": "flash-next", "qwen4-geode-q4i": "qwen4",
+           "qwen4-geode-q4i-uncensored": "qwen4-uncensored"}
+
+
+def choose(given: str | None, default: str) -> str:
+    if given:
+        key = ALIASES.get(given.lower(), given.lower())
+        if key not in MODELS:
+            raise SystemExit(f"unknown model {given!r}: one of {', '.join(MODELS)}")
+        return key
+    keys = list(MODELS)
+    print("Which model?")
+    for i, k in enumerate(keys, 1):
+        title, needs = MODELS[k]
+        print(f"  {i}) {title}{'   <- recommended for this PC' if k == default else ''}")
+        print(f"     {needs}")
+    if not sys.stdin or not sys.stdin.isatty():
+        print(f"(no console to ask: {default})")
+        return default
+    while True:
+        a = input(f"Number [{keys.index(default) + 1}]: ").strip()
+        if not a:
+            return default
+        if a.isdigit() and 1 <= int(a) <= len(keys):
+            return keys[int(a) - 1]
+
+
+def recommended() -> str:
+    """Flash-Next where the PC meets its requirements (12 GB of VRAM, 64 GB of RAM), else Qwen4."""
+    sys.path.insert(0, str(ROOT))
+    from strata_control import qwen4_geode as Q
+    try:
+        hw = Q.detect()
+    except Exception:  # noqa: BLE001 - nothing answered: the old default
+        return "flash-next"
+    return "flash-next" if hw.vram_mib >= 11 * 1024 and hw.ram_gib >= 60 and hw.cc >= 75 else "qwen4"
+
+
+def qwen4_drafter(root: Path, check_only: bool = False) -> int:
+    """RadixArk's DFlash2 drafter for Qwen4 (no licence stated in its repository, so not redistributed): fetched at the pinned
+    revision, packed here (tools/dflash2_pack.py, Q8_0) and checked against the pack measured on the RTX 5090.  A failure is a
+    message: start-server then drafts with the MTP layer (the run config is written for it).  -> 1 for --check when missing."""
+    sys.path.insert(0, str(root))
+    from strata_control import qwen4_geode as Q
+    d = Q.DRAFTER
+    out = root / Q.MODEL_DIR / d["pack"]
+    if done(out, d["pack_bytes"], d["pack_sha256"]):
+        print("DFlash2 drafter: here")
+        return 0
+    if check_only:
+        print(f"  missing: the DFlash2 drafter ({Q.MODEL_DIR}/{d['pack']}, 0.8 GB to download from {d['repo']})")
+        return 1
+    src = out.parent / "src"
+    try:
+        from huggingface_hub import hf_hub_download
+        print(f"DFlash2 drafter: {d['repo']} (0.8 GB; its repository states no licence, so it comes from there and is packed here)", flush=True)
+        got = {}
+        for name, (size, sha) in d["files"].items():
+            f = Path(hf_hub_download(repo_id=d["repo"], filename=name, revision=d["revision"], local_dir=str(src)))
+            if f.stat().st_size != size or sha256_file(f) != sha:
+                f.unlink(missing_ok=True)
+                raise RuntimeError(f"{name} is not the pinned file (deleted)")
+            got[name] = f
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("strata_dflash2_pack", root / "tools" / "dflash2_pack.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tmp = out.with_suffix(".tmp")
+        mod.pack(str(got["model.safetensors"]), str(got["config.json"]), str(tmp), say=lambda *_: None)
+        if tmp.stat().st_size != d["pack_bytes"] or sha256_file(tmp) != d["pack_sha256"]:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("the packed drafter does not match the measured one (deleted)")
+        os.replace(tmp, out)
+        mark_of(out).write_text(d["pack_sha256"] + "\n", encoding="utf-8")
+        shutil.rmtree(src, ignore_errors=True)
+    except Exception as exc:  # noqa: BLE001 - the MTP drafts instead
+        print(f"The DFlash2 drafter could not be prepared ({exc}). The model drafts with its MTP layer; run "
+              "prepare-model.cmd again to retry.")
+        return 0
+    print(f"DFlash2 drafter: ready in {out}")
+    return 0
+
+
+def qwen4_configs(root: Path, have_drafter: bool) -> list[Path]:
+    """config/strata-qwen4-geode-q4i[-uncensored].json for this PC (strata_control/qwen4_geode.py plan)."""
+    sys.path.insert(0, str(root))
+    from strata_control import qwen4_geode as Q
+    hw = Q.detect()
+    p = Q.plan(hw)
+    if p.drafter == "dflash2" and not have_drafter:
+        p.drafter, p.spec = "mtp", 3
+        p.notes.append("the DFlash2 drafter is not here yet: the MTP layer drafts (prepare-model.cmd again fetches it)")
+    print(Q.describe(hw, p))
+    for n in p.notes:
+        print("  note: " + n)
+    out = []
+    for unc, rel in ((False, Q.CONFIG), (True, Q.CONFIG_UNCENSORED)):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(Q.run_config(p, uncensored=unc), indent=1) + "\n", encoding="utf-8")
+        out.append(path)
+    return out
+
+
+def prepare_qwen4(root: Path, uncensored: bool, check_only: bool = False, download=None) -> int:
+    sys.path.insert(0, str(root))
+    from strata_control import qwen4_geode as Q
+    try:
+        hw = Q.detect()
+        p = Q.plan(hw)
+    except Q.Unsupported as exc:
+        print(f"Qwen4-35B-A3B Geode q4i cannot run on this PC: {exc}.")
+        return 2
+    print(Q.describe(hw, p))
+    if not (root / Q.ENGINE).is_file():
+        raise SystemExit(f"{Q.ENGINE} is missing: this bundle is older than 0.2.15-nvfp4.8 - run update.cmd first")
+    rc = prepare(root, root / TABLE_QWEN4.name, download=download, check_only=check_only)
+    if rc and not check_only:
+        return rc
+    have = True
+    if p.drafter == "dflash2":
+        rc = max(rc, qwen4_drafter(root, check_only))
+        have = done(root / Q.MODEL_DIR / Q.DRAFTER["pack"], Q.DRAFTER["pack_bytes"], Q.DRAFTER["pack_sha256"])
+    if check_only:
+        return rc
+    cfgs = qwen4_configs(root, have)
+    (root / "config" / "model.txt").write_text(cfgs[1 if uncensored else 0].name + "\n", encoding="utf-8")
+    print(f"Run config: {cfgs[1 if uncensored else 0].relative_to(root)} (start-server.cmd starts it; "
+          f"start-server.cmd {'qwen4' if uncensored else 'qwen4-uncensored'} starts the other one)")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="say what is there and checked; download nothing")
     ap.add_argument("--write", type=Path, metavar="FILE", help="the maintainer: write the table from setup.py")
+    ap.add_argument("--write-qwen4", type=Path, metavar="FILE", help="the maintainer: model-files-qwen4.json")
+    ap.add_argument("--plan", action="store_true", help="Qwen4: print the flags this PC gets; download nothing")
+    ap.add_argument("model", nargs="?", help="flash-next | qwen4 | qwen4-uncensored (asked when not given)")
     a = ap.parse_args(argv)
     if a.write:
         write_table(a.write)
         return 0
+    if a.write_qwen4:
+        write_table_qwen4(a.write_qwen4)
+        return 0
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    if a.plan:
+        sys.path.insert(0, str(ROOT))
+        from strata_control import qwen4_geode as Q
+        try:
+            hw = Q.detect()
+            print(Q.describe(hw, Q.plan(hw)))
+        except Q.Unsupported as exc:
+            print(f"Qwen4-35B-A3B Geode q4i cannot run on this PC: {exc}.")
+            return 2
+        return 0
+    key = choose(a.model, recommended()) if not a.check or a.model else "flash-next"
+    if key.startswith("qwen4"):
+        return prepare_qwen4(ROOT, key == "qwen4-uncensored", check_only=a.check)
     rc = prepare(check_only=a.check)
+    if rc == 0 and not a.check:
+        (ROOT / "config").mkdir(exist_ok=True)
+        (ROOT / "config" / "model.txt").write_text(Path(CONFIG).name + "\n", encoding="utf-8")
     if rc == 0 or a.check:                          # the model's files first: the drafter is for a model that is here
         rc = max(rc, drafter(check_only=a.check))
         rc = max(rc, tuned_mtp(check_only=a.check))

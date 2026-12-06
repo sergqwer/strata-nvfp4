@@ -4,8 +4,8 @@
 
 1. Refuses a working tree with uncommitted changes (BUILD.json names the commit the engine was built from;
    --allow-dirty for a local try, marked "dirty" there and refused by release/publish.py).
-2. Builds the portable engine itself (release/build-release.cmd: STRATA_PORTABLE=ON, sm_75/86/89/120 (the W4A4 unit 120a),
-   build-release/) and the image encoder (release/build-vision.cmd: CPU only, build-vision-cpu/), and checks with
+2. Builds the portable engine itself (release/build-release.cmd: STRATA_PORTABLE=ON, sm_75/80/86/89/120 (the W4A4 unit 120a),
+   build-release/; the Qwen4-35B-A3B engine, -DSTRATA_GEOMETRY=q4_lite, build-release-q4lite/ -> engine/strata-q4lite.exe) and the image encoder (release/build-vision.cmd: CPU only, build-vision-cpu/), and checks with
    ninja dry runs that both are current - a bundle once shipped the previous release's engine.
    --engine-from CHECKOUT takes them from another checkout's build-release/ and build-vision-cpu/ instead (a worktree
    of the same commit's engine): only when every engine source there is this commit's (git trees and the llama.cpp
@@ -38,13 +38,14 @@ OUT = REPO / "dist" / "strata-nvfp4"
 CUDA = pathlib.Path(os.environ["CUDA_PATH"])
 CUDA_BIN = CUDA / "bin" / "x64" if (CUDA / "bin" / "x64" / "cublas64_13.dll").exists() else CUDA / "bin"
 LLAMA = REPO / "third_party" / "llama.cpp"
-VERSION = "0.2.15-nvfp4.7"
+VERSION = "0.2.15-nvfp4.8"
 ZIP = REPO / "dist" / ("strata-nvfp4-v%s-windows-x64.zip" % VERSION)
 SETUP_ZIP = REPO / "dist" / "strata-windows-x64.zip"   # setup.py's PREBUILT_ASSET
 allow_dirty = "--allow-dirty" in sys.argv[1:]
 ENGINE_FROM = pathlib.Path(sys.argv[sys.argv.index("--engine-from") + 1]).resolve() if "--engine-from" in sys.argv else None
 BUILT = ENGINE_FROM or REPO                            # the checkout whose build-release/ and build-vision-cpu/ are taken
 ENGINE = BUILT / "build-release" / "strata.exe"
+ENGINE_Q4 = BUILT / "build-release-q4lite" / "strata.exe"   # strata-nvfp4 0.2.15-nvfp4.8: Qwen4-35B-A3B (q4_lite geometry)
 VISION = BUILT / "build-vision-cpu" / "bin" / "strata-vision.exe"
 # strata-nvfp4: the new interface's runtime, an official Node.js LTS build (https://nodejs.org/dist/)
 NODE_VERSION = "24.22.0"
@@ -89,6 +90,10 @@ for script, build, target, exe in (("build-release.cmd", "build-release", "strat
     dry = subprocess.run(["ninja", "-C", str(BUILT / build), "-n", target], capture_output=True, text=True)
     if not exe.exists() or dry.returncode != 0 or "no work to do" not in dry.stdout:
         sys.exit("make_windows_bundle: %s is not current after the build:\n%s" % (exe, dry.stdout[-2000:]))
+# the Qwen4 engine (release/build-release.cmd builds it after the Flash-Next one)
+dry = subprocess.run(["ninja", "-C", str(BUILT / "build-release-q4lite"), "-n", "strata"], capture_output=True, text=True)
+if not ENGINE_Q4.exists() or dry.returncode != 0 or "no work to do" not in dry.stdout:
+    sys.exit("make_windows_bundle: %s is not current after the build:\n%s" % (ENGINE_Q4, dry.stdout[-2000:]))
 
 if OUT.exists():
     shutil.rmtree(OUT)
@@ -103,6 +108,7 @@ def cp(src, dst):
 
 # engine: the portable build and the cuBLAS it links (the CUDA runtime is static), and the image encoder
 cp(ENGINE, OUT / "engine" / "strata.exe")
+cp(ENGINE_Q4, OUT / "engine" / "strata-q4lite.exe")      # strata_control/qwen4_geode.py ENGINE (it opens no strata_kq.dll)
 cp(VISION, OUT / "engine" / "strata-vision.exe")
 # upstream 0.1.44: the K-quant prompt kernels are a library of their own, opened only for a model with those experts and
 # STRATA_MMQ_KQ=1 (setup writes it for Unsloth's UD-Q5_K_XL / UD-Q6_K_XL); the release build makes it beside the engine
@@ -113,10 +119,11 @@ cp(KQ, OUT / "engine" / "strata_kq.dll")
 for dll in ("cublas64_13.dll", "cublasLt64_13.dll"):
     cp(CUDA_BIN / dll, OUT / "engine" / dll)
 (OUT / "engine" / "BUILD.json").write_text(json.dumps({
-    "version": VERSION, "source": "release", "archs": [75, 86, 89, 120], "ptx": False, "cuda": CUDA.name.lstrip("v"),
+    "version": VERSION, "source": "release", "archs": [75, 80, 86, 89, 120], "ptx": False, "cuda": CUDA.name.lstrip("v"),
     "vision": "cpu", "vision_gpu": True, "portable": True, "fork": "https://github.com/sergqwer/strata-nvfp4",
     "commit": git("rev-parse", "--short", "HEAD"), "dirty": bool(dirty),
-    "engine_sha256": hashlib.sha256(ENGINE.read_bytes()).hexdigest(), "cuda_libs": "bundled"}, indent=1) + "\n")
+    "engine_sha256": hashlib.sha256(ENGINE.read_bytes()).hexdigest(),
+    "engine_q4lite_sha256": hashlib.sha256(ENGINE_Q4.read_bytes()).hexdigest(), "cuda_libs": "bundled"}, indent=1) + "\n")
 
 # the server (with its chat page) and the tools
 shutil.copytree(REPO / "serve", OUT / "serve", ignore=skip)

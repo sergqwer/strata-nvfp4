@@ -1,11 +1,16 @@
 @echo off
 setlocal
-rem Downloads the model ready-made into models\: qwen-nvfp4-gptq, the original Qwen3.8-Flash-Next with every expert
-rem NVFP4 by this fork's GPTQ (Maximilian228/Qwen3.8-Flash-Next-NVFP4-GPTQ-Strata, at the revision model-files.json
-rem pins, as setup.py installs it), and the image encoder. Every file is checked against its SHA-256; nothing is
-rem converted. Needs Python 3.11+ on PATH and ~130 GB free on this drive. A stopped run resumes: start it again.
-rem prepare-model.cmd --check only says what is there. On a card like the RTX 5090 it also prepares the DFlash2
-rem drafter (1.2 GB once), which drafts for this model there; elsewhere the model's MTP layer drafts.
+rem Downloads a model ready-made into models\ - asked which, or named:
+rem   prepare-model.cmd flash-next        Qwen3.8-Flash-Next 125B, every expert NVFP4 by this fork's GPTQ
+rem                                       (Maximilian228/Qwen3.8-Flash-Next-NVFP4-GPTQ-Strata) + the image encoder, ~130 GB
+rem   prepare-model.cmd qwen4             Qwen4-35B-A3B with Geode's q4i GPTQ pack
+rem                                       (Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata), ~44 GB; the run config is made
+rem                                       for this PC's card and RAM (tools\bundle_model.py --plan shows it)
+rem   prepare-model.cmd qwen4-uncensored  the same files, Geode's refusal mask on by default
+rem Every file is checked against its SHA-256 at the revision model-files*.json pins; nothing is converted. Needs
+rem Python 3.11+ on PATH. A stopped run resumes: start it again. --check only says what is there. On a card like the
+rem RTX 5090 it also prepares the DFlash2 drafter (fetched from its maker and packed here once); elsewhere the
+rem model's MTP layer drafts.
 cd /d "%~dp0"
 set "PY=.venv-model\Scripts\python.exe"
 set "HF_XET_HIGH_PERFORMANCE=1"

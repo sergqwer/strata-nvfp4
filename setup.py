@@ -692,6 +692,17 @@ OWN_PATH_FAMILIES = {
                "vision": True, "state_gb": 0.07}
 }
 PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and tests that import it)
+# strata-nvfp4 0.2.15-nvfp4.8: Qwen4-35B-A3B with Geode's q4i GPTQ pack (strata_control/qwen4_geode.py: the pinned
+# files, the q4_lite engine beside the Flash-Next one, the flags for this PC).  Installed by install_qwen4_geode; the
+# uncensored choice is the same files with Geode's refusal mask on by default (a request can still switch it).
+QWEN4_GEODE_FAMILIES = {
+    "qwen4-geode-q4i": {"title": "Qwen4-35B-A3B Geode q4i", "by": "Qwen; q4i GPTQ pack by Geode (this fork's author)",
+                        "about": "35B MoE, 3B active, on any RTX 20-50 with 6 GB of VRAM and 32 GB of RAM; censored by default",
+                        "tag": "qwen4-geode-q4i", "arch": "qwen4exp-geode", "uncensored": False},
+    "qwen4-geode-q4i-uncensored": {"title": "Qwen4-35B-A3B Geode q4i, uncensored", "by": "the same files",
+                                   "about": "Geode's refusal mask on by default (the API's \"uncensored\" switches it per request)",
+                                   "tag": "qwen4-geode-q4i", "arch": "qwen4exp-geode", "uncensored": True},
+}
 
 # Every model file Strata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
@@ -7217,13 +7228,18 @@ def previous_config(elsewhere_first: list, settings: dict):
 
 def own_path_config(cfg: dict) -> bool:
     """A config for a family with its own engine path (Qwen3.6): its --mtp is a draft count, not a draft layer."""
-    return cfg.get("arch") in {d["arch"] for d in OWN_PATH_FAMILIES.values()}
+    return cfg.get("arch") in {d["arch"] for d in (*OWN_PATH_FAMILIES.values(), *QWEN4_GEODE_FAMILIES.values())}
 
 
 def choices_from_config(cfg_path: Path) -> dict:
     """The setup answers a config was written with (family, size, context, KV, images, projection, network)."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     tag = cfg_path.stem[len("strata-"):]
+    if tag.startswith("qwen4-geode-q4i"):              # strata-nvfp4: Qwen4 Geode q4i (one file set; the flags are this PC's)
+        return {"family": "qwen4-geode-q4i-uncensored" if cfg.get("uncensored") else "qwen4-geode-q4i", "model": None,
+                "context": None, "kv": None, "vision": "none", "esp": "off", "host": cfg.get("host"),
+                "api_key": cfg.get("api_key"), "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
+                "cuda": None, "vram_reserve_mib": None, "uncensored": "on" if cfg.get("uncensored") else "off"}
     own = next((f for f, d in OWN_PATH_FAMILIES.items() if tag.startswith(d["tag"])), None)
     if own is not None:                                # Qwen3.6: its own sizes; no KV / images / projection settings
         d = OWN_PATH_FAMILIES[own]
@@ -9935,6 +9951,98 @@ def own_path_parallel_note(a_parallel, fam: dict, model: str, vram_gb: float, ct
     return lines
 
 
+def install_qwen4_geode(a, family, gpu, hip, cuda_tk, multi, port, ram, adopted):
+    """strata-nvfp4 0.2.15-nvfp4.8: Qwen4-35B-A3B Geode q4i - the files ready-made from Hugging Face (pinned revision,
+    size and SHA-256), RadixArk's DFlash2 drafter where the card drafts with it (fetched from its maker, packed here),
+    the q4_lite engine of this fork's ready-made engine, and the flags for this PC (strata_control/qwen4_geode.py
+    plan: context, drafter, prompt chunk, VRAM reserve).  Nothing to choose but the model."""
+    from strata_control import qwen4_geode as Q
+    fam = QWEN4_GEODE_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    say("  Licenses: Qwen4-35B-A3B Apache 2.0 (https://huggingface.co/Qwen/Qwen4-35B-A3B); the Geode pack Apache 2.0")
+    if hip or a.backend == "sycl":
+        fail(f"{fam['title']} runs on NVIDIA (CUDA) cards only so far", "choose another model")
+    if not Q.REVISION:
+        fail(f"{fam['title']}: this checkout pins no published revision of {Q.REPO} yet", "update Strata (git pull)")
+    if multi:
+        warn(f"{fam['title']} runs on one GPU: using GPU {gpu.get('index', 0)} ({gpu_name(gpu)}) only")
+    try:
+        hw = Q.detect(int(gpu.get("index", 0) or 0))
+        plan = Q.plan(hw)
+    except Q.Unsupported as e:
+        fail(f"{fam['title']} cannot run on this PC: {e}", "choose another model, or run it on a PC that has that")
+    ok("this PC: " + Q.describe(hw, plan))
+    for n in plan.notes:
+        say("  note: " + n)
+    unc = uncensored_choice(a)
+    uncensored = fam["uncensored"] if unc is None else unc == "on"
+    ok("censorship: " + ("off by default (Geode's refusal mask on)" if uncensored else "on by default")
+       + " - the mask is loaded either way; the web app's Disable censorship switch and the API's \"uncensored\" change it per request")
+    folder = Path(a.models_dir) / Q.FAMILY
+    left = sum(size for rel, (size, _sha) in Q.FILES.items() if not (folder / rel).is_file()) / 1e9
+    if left and free_gb(folder) < left + 1:
+        fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free",
+             "use --models-dir on a bigger drive")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(),
+                "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Strata engine")
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, None, cuda_tk, "none")
+    exe = eng / Path(Q.ENGINE).name
+    if not exe.is_file():
+        fail(f"this engine ({meta.get('version')}) has no Qwen4 build ({exe.name}): it comes with this fork's ready-made "
+             "engine from 0.2.15-nvfp4.8", "run setup again without --build (or use the Windows bundle from the releases page)")
+    ok(f"engine: {exe}")
+
+    step(5, f"downloading {fam['title']}")
+    base = f"{hf_endpoint()}/{Q.REPO}/resolve/{Q.REVISION}/"
+    for rel, (size, sha) in Q.FILES.items():
+        dst = folder / rel
+        download(base + rel, dst, unpinned_ok=False)
+        verify_sha256(dst, size, sha)
+    ok(f"model files: {folder}")
+    if plan.drafter == "dflash2":
+        d = Q.DRAFTER
+        pack = folder / d["pack"]
+        if not (pack.is_file() and pack.stat().st_size == d["pack_bytes"] and done(pack)):
+            src = pack.parent / "src"
+            for name, (size, sha) in d["files"].items():
+                download(f"{hf_endpoint()}/{d['repo']}/resolve/{d['revision']}/{name}", src / name, "the DFlash2 drafter", unpinned_ok=False)
+                verify_sha256(src / name, size, sha)
+            run([sys.executable, str(ROOT / "tools" / "dflash2_pack.py"), str(src / "model.safetensors"),
+                 str(src / "config.json"), str(pack)])
+            verify_sha256(pack, d["pack_bytes"], d["pack_sha256"])
+            shutil.rmtree(src, ignore_errors=True)
+        ok(f"DFlash2 drafter (RadixArk's, packed here): {pack}")
+
+    step(6, "writing the start script")
+    cfg = Q.run_config(plan, uncensored=uncensored, model_dir=str(folder).replace("\\", "/"))
+    cfg.update({"exe": str(exe), "cwd": str(ROOT), "arch": fam["arch"], "log": str(home() / f"strata-{fam['tag']}.log"),
+                "lib_dirs": lib_dirs, "port": port})
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{fam['tag']}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(fam["tag"], cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port, a.gpu, yes=a.yes, layer_split=None,
+                 keep={"host": a.host, "api_key": a.api_key, "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})
+
+
 def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     """Steps 2-7 for a family with its own engine path (OWN_PATH_FAMILIES: Qwen3.6-35B-A3B): the size, the context, the
     engine, the GGUF (pinned revision, size and SHA-256), the tokenizer from the GGUF, the config and the start
@@ -10563,7 +10671,7 @@ def main() -> int:
                                               and (not _peek("--family") or retired.is_name(_peek("--family")))):
         say("  " + retired.NOT_OFFERED)                # DeepSeek: no longer offered (strata_control/retired.py)
         return 2
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **QWEN4_GEODE_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
                 and not any(model_alias(_peek("--model")) in f["models"] for f in OWN_PATH_FAMILIES.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
@@ -10807,7 +10915,8 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    say("Strata - " + (OWN_PATH_FAMILIES[a.family]["title"] if a.family in OWN_PATH_FAMILIES else "Qwen3.8-Flash-Next")
+    say("Strata - " + (OWN_PATH_FAMILIES[a.family]["title"] if a.family in OWN_PATH_FAMILIES else
+                       QWEN4_GEODE_FAMILIES[a.family]["title"] if a.family in QWEN4_GEODE_FAMILIES else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
     if a.update or not (a.setup or a.model or a.family or a.check or a.no_start or a.calibrate or a.rollback_engine):
@@ -11148,7 +11257,7 @@ def main() -> int:
         except (OSError, ValueError, KeyError, TypeError):
             inst = None
         # the NVFP4 default where the PC meets its requirements; a --model (a GGUF size) keeps the GGUF default
-        rec_fam = inst if inst in nv + fams + list(OWN_PATH_FAMILIES) else STRIX_HALO_FAMILY if strix else NVFP4_DEFAULT \
+        rec_fam = inst if inst in nv + fams + list(OWN_PATH_FAMILIES) + list(QWEN4_GEODE_FAMILIES) else STRIX_HALO_FAMILY if strix else NVFP4_DEFAULT \
             if NVFP4_DEFAULT in nv and not a.model and nvfp4_short(gpu, ram, NVFP4_DEFAULT) is None else \
             tier[0] if tier and tier[0] in fams else fams[0]   # upstream 0.2.0: the RAM + VRAM tier
         fams = nv + fams
@@ -11162,10 +11271,11 @@ def main() -> int:
         for f, why in nv_why.items():
             if why:
                 say(f"     ({NVFP4_FAMILIES[f]['title']}: not offered, {why})")
-        rest = [*(f for f in OWN_PATH_FAMILIES if not OWN_PATH_FAMILIES[f].get("feed")),
+        rest = [*(f for f in QWEN4_GEODE_FAMILIES if not hip),
+                *(f for f in OWN_PATH_FAMILIES if not OWN_PATH_FAMILIES[f].get("feed")),
                 *(f for f in OWN_PATH_FAMILIES if OWN_PATH_FAMILIES[f].get("feed")), *feed_late]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **QWEN4_GEODE_FAMILIES}[f]
             say(f"  {j}) {d['title']:20s} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
@@ -11175,6 +11285,10 @@ def main() -> int:
             say("  " + tier_note(ram, low_ram_vram(gpu)))
         family = allf[int(ask("Which model?", [str(i) for i in range(1, len(allf) + 1)],
                               str(allf.index(rec_fam) + 1), a.yes)) - 1]
+    if family in QWEN4_GEODE_FAMILIES:                 # strata-nvfp4: Qwen4 Geode q4i, its own steps 2-7
+        if a.dry_run:
+            fail("--dry-run shows the plan of this fork's NVFP4 models only", "--family " + ", ".join(NVFP4_FAMILIES))
+        return install_qwen4_geode(a, family, gpu, hip, cuda_tk, multi, port, ram, adopted)
     if family in OWN_PATH_FAMILIES:                    # Qwen3.6: its own engine path, its own steps 2-7
         if a.dry_run:
             fail("--dry-run shows the plan of this fork's NVFP4 models only",
