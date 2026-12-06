@@ -1197,6 +1197,30 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                                        qsa_shapes(g), stream);
 }
 
+void qsa_kv_resolve_multi(const QsaState* const* sts, const int32_t* const* ids, const int32_t* const* steps,
+                          const int64_t* n_q, int n, const ModelGeometry& g, int64_t cap, void* stream) {
+    strata::kernels::KvResolveItem it[strata::kernels::kKvResolveMax];
+    int m = 0, fmt = -1;
+    for (int i = 0; i < n; ++i) {
+        const QsaState& st = *sts[i];
+        if (st.kv_mode != 1) continue;
+        const int f = qsa_kv_format(st);
+        if (m == strata::kernels::kKvResolveMax || (fmt >= 0 && f != fmt)) {   // (one launch takes one format, 8 slots)
+            strata::kernels::kv_stream_resolve_multi(it, m, fmt, cap, qsa_shapes(g), stream);
+            m = 0;
+        }
+        fmt = f;
+        it[m].map = st.map;
+        it[m].slots = qsa_attn_pools(st);
+        it[m].host = st.host;
+        it[m].ids = ids[i];
+        it[m].steps = steps[i];
+        it[m].n_q = n_q[i];
+        ++m;
+    }
+    if (m > 0) strata::kernels::kv_stream_resolve_multi(it, m, fmt, cap, qsa_shapes(g), stream);
+}
+
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    uint64_t n = 0;    n += (uint64_t) q8k_bytes(g.n_embd);    n += (uint64_t) (g.n_embd / 32) * 34;
 // block_q8_0
 n += (uint64_t) g.n_embd * 2;    n += (uint64_t) g.n_head * 2 * g.head_dim * 4;    n += (uint64_t) g.n_head * g.head_dim * 4;    n += (uint64_t) g.n_head_kv * g.head_dim * 4 * 2;    n += (uint64_t) g.idx_key_dim * 4;    n += (uint64_t) g.idx_q_heads * g.idx_key_dim * 4;    n += (uint64_t) max_cells * 4;    n += (uint64_t) cap * 4;    n += (uint64_t) cap * g.n_head_kv * g.head_dim * 2 * 2;    n += (uint64_t) g.n_head * g.head_dim * 4;

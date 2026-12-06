@@ -20,6 +20,7 @@
 #include <sys/resource.h>
 #endif
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -276,6 +277,91 @@ struct PleTable::Impl {
     std::string path;
     uint64_t table_offset = 0;
     mutable int check_reports = 0;
+    // --ple-io ram on Windows (load_anon): the table read unbuffered into anonymous memory instead of a locked mapping
+    void* anon = nullptr;
+    uint64_t anon_bytes = 0;
+    bool anon_large = false;
+    std::string load_note;
+#if defined(_WIN32)
+    /// Reads the table [off, off + need) of `p` into anonymous memory (large pages when allowed, else 4 KiB pages then
+    /// locked) with unbuffered high-queue-depth reads: the mapped view + VirtualLock faulted it in one page at a time
+    /// (~1-2 GiB/s, 10-18 s for the 19.1 GiB FP8 table).  The file must not be mapped meanwhile (NTFS then serializes
+    /// unbuffered reads).  False (nothing kept, `note` says why) on any failure; the caller then maps and locks as before.
+    bool load_anon(const std::string& p, uint64_t off, uint64_t need, std::string& note) {
+        const uint64_t a0 = off & ~(uint64_t) 4095, a1 = (off + need + 4095) & ~(uint64_t) 4095;
+        uint64_t bytes = a1 - a0;
+        uint64_t large = 0;   // the large-page prefix (the rest, if any, is 4 KiB pages to lock)
+        std::string an;
+        const auto t0 = std::chrono::steady_clock::now();
+        void* m = strata::platform::alloc_resident(bytes, large, an);
+        if (m == nullptr) { note = an; return false; }
+        const auto t1 = std::chrono::steady_clock::now();
+        std::string err;
+        if (!strata::platform::read_unbuffered(p, a0, m, a1 - a0, off + need - a0, err)) {
+            strata::platform::free_resident(m);
+            note = err;
+            return false;
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        if (large < bytes) {
+            uint8_t* tail = (uint8_t*) m + large;
+            const strata::platform::LockResult lr = strata::platform::lock_resident(tail, bytes - large);
+            if (!lr.ok || lr.locked_bytes < bytes - large) {
+                if (lr.locked_bytes > 0) strata::platform::unlock_resident(tail, lr.locked_bytes);
+                strata::platform::free_resident(m);
+                note = "lock failed: " + lr.note;
+                return false;
+            }
+        }
+        const auto t3 = std::chrono::steady_clock::now();
+        auto sec = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+        anon = m;
+        anon_bytes = bytes;
+        anon_large = large == bytes;
+        data = (const uint8_t*) m + (off - a0);
+        locked = true;
+        char buf[640];
+        std::snprintf(buf, sizeof buf, "read unbuffered into %s: alloc %.2f s, read %.2f s (%.2f GiB/s), lock %.2f s", an.c_str(),
+                      sec(t0, t1), sec(t1, t2), (double) need / (1ull << 30) / std::max(1e-6, sec(t1, t2)), sec(t2, t3));
+        note = buf;
+        return true;
+    }
+#endif
+    void free_anon() {
+        if (anon != nullptr) strata::platform::free_resident(anon);   // (frees a locked region too)
+        anon = nullptr;
+        anon_bytes = 0;
+        anon_large = false;
+    }
+    /// STRATA_PLE_VERIFY=1: the table in memory against the file, byte for byte (buffered reads: the check run only)
+    void verify_against_file(const std::string& p, uint64_t off, uint64_t need) const {
+        std::FILE* f = std::fopen(p.c_str(), "rb");
+        if (f == nullptr) { std::fprintf(stderr, "strata: PLE verify: cannot open %s\n", p.c_str()); return; }
+        const size_t kChunk = 64u << 20;
+        std::vector<uint8_t> buf(kChunk);
+        uint64_t bad_at = ~(uint64_t) 0;
+#if defined(_WIN32)
+        const bool sought = _fseeki64(f, (long long) off, SEEK_SET) == 0;
+#else
+        const bool sought = fseeko(f, (off_t) off, SEEK_SET) == 0;
+#endif
+        uint64_t done = 0;
+        while (sought && done < need) {
+            const size_t n = (size_t) std::min<uint64_t>(kChunk, need - done);
+            if (std::fread(buf.data(), 1, n, f) != n) { bad_at = done; break; }
+            if (std::memcmp(buf.data(), data + done, n) != 0) {
+                for (size_t i = 0; i < n; ++i)
+                    if (buf[i] != data[done + i]) { bad_at = done + i; break; }
+                break;
+            }
+            done += n;
+        }
+        std::fclose(f);
+        if (sought && bad_at == ~(uint64_t) 0)
+            std::fprintf(stderr, "strata: PLE verify: the table in memory is identical to the file (%llu B)\n", (unsigned long long) need);
+        else
+            std::fprintf(stderr, "strata: PLE verify: MISMATCH at table byte %llu\n", (unsigned long long) bad_at);
+    }
     static bool check_on() {
         static const bool on = [] { const char* v = std::getenv("STRATA_PLE_CHECK"); return v != nullptr && std::atoi(v) != 0; }();
         return on;
@@ -446,6 +532,33 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
 #if defined(_WIN32)
+        // The fast load (STRATA_PLE_RAM_READ=0 keeps the locked mapping): unmap, read unbuffered into anonymous memory.
+        const char* rr = std::getenv("STRATA_PLE_RAM_READ");
+        const uint64_t table_off = impl_->file->data_start() + t->offset;
+        impl_->path = gguf_path;
+        impl_->table_offset = table_off;
+        if (rr == nullptr || std::atoi(rr) != 0) {
+            delete impl_->file;
+            impl_->file = nullptr;
+            impl_->data = nullptr;
+            std::string note;
+            if (!impl_->load_anon(gguf_path, table_off, need, note)) {
+                std::fprintf(stderr, "strata: PLE table: the unbuffered load failed (%s); mapping and locking it instead\n", note.c_str());
+                try {
+                    impl_->file = new GgufFile(gguf_path);
+                } catch (const std::exception& e) {
+                    err = e.what();
+                    close();
+                    return false;
+                }
+                const TensorInfo* t2 = impl_->file->find("per_layer_token_embd.weight");
+                if (t2 == nullptr) { err = "per_layer_token_embd.weight vanished from " + gguf_path; close(); return false; }
+                impl_->data = impl_->file->tensor_data(*t2);
+            } else {
+                impl_->load_note = note;
+            }
+        }
+        if (impl_->anon == nullptr) {
         // Windows has no mlock: the platform helper raises the process's minimum working set and
         // VirtualLocks the mapped table instead (ordinary accounts hold the privilege). A failure
         // falls back to touching the pages, i.e. plain mmap behaviour, with a warning - same as POSIX.
@@ -469,6 +582,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             for (uint64_t off = 0; off < need; off += 4096) sink = sink + impl_->data[off];
             (void) sink;
         }
+        if (impl_->locked) impl_->load_note = "mapped + VirtualLock";
+        }
+        if (const char* v = std::getenv("STRATA_PLE_VERIFY"); v != nullptr && std::atoi(v) != 0)
+            impl_->verify_against_file(gguf_path, table_off, need);
 #else
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
@@ -569,6 +686,8 @@ void PleTable::close() {
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
+    impl_->free_anon();
+    impl_->load_note.clear();
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
@@ -581,12 +700,31 @@ bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
+    if (impl_->anon != nullptr) {
+        // the anonymous copy cannot be "unlocked" without the page file taking it: map the file again (its pages come back
+        // from the drive on demand, reclaimable as before) and free the copy.  Every reader holds `mu`.
+        GgufFile* f = nullptr;
+        try {
+            f = new GgufFile(impl_->path);
+        } catch (const std::exception&) {
+            return false;
+        }
+        const TensorInfo* t = f->find("per_layer_token_embd.weight");
+        if (t == nullptr) { delete f; return false; }
+        impl_->file = f;
+        impl_->data = f->tensor_data(*t);
+        impl_->free_anon();
+        impl_->locked = false;
+        impl_->load_note = "mapped (the RAM copy given back)";
+        return true;
+    }
     strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
     impl_->locked = false;
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }
+const std::string& PleTable::load_note() const { return impl_->load_note; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }

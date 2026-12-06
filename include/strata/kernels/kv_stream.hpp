@@ -100,6 +100,19 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
 
+/// Batch windows (STRATA_KV_RESOLVE_MULTI, default on; =0 one kv_stream_resolve per slot): up to kKvResolveMax
+/// slots' resolves in one launch (a block per slot) and their copies in one more.  The same claims and copies.
+inline constexpr int kKvResolveMax = 8;
+struct KvResolveItem {
+    KvStreamMap map;
+    QsaAttnPools slots;
+    KvHostPools host;
+    const int32_t* ids = nullptr;
+    const int32_t* steps = nullptr;
+    int64_t n_q = 0;
+};
+void kv_stream_resolve_multi(const KvResolveItem* items, int n, int fmt, int64_t cap, const QsaShapes& s, void* stream);
+
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 

@@ -42,7 +42,11 @@ namespace K = strata::kernels;
 
 int nibble_main(int argc, char** argv);
 
+static int bench_main(int argc, char** argv);
 int main(int argc, char** argv) {
+    try { return bench_main(argc, argv); } catch (const std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 1; }
+}
+static int bench_main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 2 && std::strcmp(argv[1], "--nibble") == 0) return nibble_main(argc, argv);
     if (argc < 7) {

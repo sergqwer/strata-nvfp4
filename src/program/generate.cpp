@@ -319,6 +319,12 @@ namespace nib = strata::core::nibble;
 #else
 [[maybe_unused]] constexpr bool kMmqBuilt = false;
 #endif
+// qwen4-load: the expert arena's buffered readers (a warm restart copies from the file cache); STRATA_ARENA_THREADS, default 12
+// (16.88 GiB warm: 6 readers 5.6 GiB/s, 12 8.4 GiB/s, 16 9.4 GiB/s but the dense load beside it 0.2 s slower)
+static int arena_read_threads() {
+    const char* v = std::getenv("STRATA_ARENA_THREADS");
+    return v != nullptr && *v ? std::clamp(std::atoi(v), 1, 32) : 12;
+}
 // Windows' WDDM driver model: native Windows, or WSL2 (its GPU goes through /dev/dxg to the Windows driver).  There,
 // pinning a large arena into two CUDA contexts leaves WDDM refusing every later allocation (the 5080 + 3090 rig);
 // a Linux driver has no such limit (#253: the 8 GiB cap cost a 4090 + 3060 split 3x of its prompt speed).
@@ -580,6 +586,12 @@ bool slot_ckpt_move_env() {
         const char* v = std::getenv("STRATA_SLOT_CKPT_MOVE");
         return v && v[0] != '0';
     }();
+    return on;
+}
+// bat2: --batch-mtp's serial windows draft every slot's proposal as an asynchronous chain at once (STRATA_BATCH_MTP_CHAIN=0: one
+// draft() after another, as before)
+bool batch_mtp_chain_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_BATCH_MTP_CHAIN"); return v == nullptr || v[0] != '0'; }();
     return on;
 }
 // STRATA_SLOT_COPY_BATCHSYNC=1 (read once; off by default): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
@@ -5022,6 +5034,19 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // --serve --batch > 1: a prompt is read on a thread of its own beside the decoding slots by default (no slot
+    // stops for an admission: 8 x 8K stall 487 -> 34 ms, TTFT ~8% longer), which needs --no-prefill-borrow (the
+    // prompt takes no cache slots the windows read).  STRATA_BATCH_CONCURRENT_READ=0: the serial read and the
+    // borrow as asked.
+    if (o.serve && o.batch > 1) {
+        const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+        const bool on = v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        if (on && !o.no_prefill_borrow) o.no_prefill_borrow = true;
+        std::fprintf(stderr, "strata serve: --batch %d: %s\n", o.batch,
+                     on ? "prompts are read beside the decoding slots (concurrent read, --no-prefill-borrow; "
+                          "STRATA_BATCH_CONCURRENT_READ=0 turns it off)"
+                        : "prompts are read with the slots paused (STRATA_BATCH_CONCURRENT_READ=0)");
+    }
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
@@ -6380,10 +6405,107 @@ int main(int argc, char** argv) {
         strata::core::pin_reserve_take();   // upstream's pinned-memory headroom, handed back after the join
         arena_thread = std::thread([&, pin_limit, arena_dev] {
             cudaSetDevice(arena_dev);
-            arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, arena_err, pin_limit,
+            arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, arena_read_threads(), arena_err, pin_limit,
                                       o.shared_expert_arena);
         });
     }
+    // qwen4-load: the PLE table opens on its own thread beside the dense weights - its --ple-io ram read is disk-bound, the
+    // dense load is not - and is joined where it used to open.  STRATA_PLE_OPEN_SYNC=1 opens it in place as before.
+    strata::kernels::PleTable ple_table;
+    bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
+    strata::kernels::PleIoOptions pio;
+    bool ple_auto_ram = false;
+    auto tpl = Clock::now();
+    std::string ple_open_err;
+    double ple_open_s = 0.0;
+    int ple_open_rc = 0;
+    auto ple_open_fn = [&]() -> int {
+        pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
+        pio.lock = o.ple_io == "ram";
+        tpl = Clock::now();
+        pio.max_inflight = (uint32_t) o.ple_inflight;
+        pio.cache_rows = (uint64_t) o.ple_row_cache;
+        pio.io_thread = !o.ple_sync_submit;
+        // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
+        // reads 50-150 ms after ~250 ms without a command.  STRATA_SSD_KEEPALIVE = ms without a read before one
+        // page is read anyway (default 100, 0 = off), STRATA_SSD_KEEPALIVE_WINDOW = seconds after the last row
+        // request that this goes on (default 60; then the SSD may sleep until the next request).
+        {
+            const char* ka = std::getenv("STRATA_SSD_KEEPALIVE");
+            const char* kw = std::getenv("STRATA_SSD_KEEPALIVE_WINDOW");
+            pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
+            pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
+            if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
+        }
+        if (!ple_table.open(o.ple_gguf, ple_open_err, pio)) {
+            return 1;
+        }
+        // 0.2.7 (R9700 measurement): keep the table resident in RAM when the PC can afford it.  The rows of a
+        // prompt token are random 90 B reads in a 28.8 GB table, so even a cached direct read pays ~100 us a
+        // token and a mapped read pays a minor fault a row.  Measured on p620 (R9700, IQ3_S, 8K prompt, 24576
+        // expert pairs of which 13207 resident): PLE block 845 ms direct / 451 ms mmap / 132 ms resident,
+        // prompt 2125 / 2368 / 2611 tok/s, and the answer md5 was identical in all three.  The RAM cost is the
+        // table itself; the policy needs 8 GiB of headroom on top of it (available_host_bytes accounts for
+        // cgroups and --memory-limit-mib), an explicit --ple-io always wins, and STRATA_PLE_AUTO_RAM=0 turns it off.
+        // The expert arena is filled AFTER this point and wants its own RAM (51 GiB for IQ3_S), so the table is admitted
+        // only when RAM holds table + arena + headroom (strata/core/ple_residency.hpp).  Measured on the 64 GB RTX 5070 PC
+        // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
+        // died with error 1453 (ERROR_WORKING_SET_QUOTA).
+        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
+            const strata::kernels::PleIoOptions direct_pio = pio;
+            const char* auto_ram = std::getenv("STRATA_PLE_AUTO_RAM");
+            bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
+#if defined(__APPLE__)
+            // Not on the Mac unless asked (STRATA_PLE_AUTO_RAM=1): unified memory with the experts mapped from the file cache.  M5 Max,
+            // IQ3_S, 3 interleaved pairs: with the 26.8 GiB table locked, a cold 4K prompt after decode work is 10.6% slower (-10.7 -10.6
+            // -10.0) than the same build with direct reads, the footprint is 42 GB against 15 and free memory dips to 19 GB against 46;
+            // decode is the same (+0.2..0.6% median, inside the spread).  The Mac had direct reads until sample_host_memory learned
+            // to read macOS RAM (the conversation cache fix), which let this policy fire there.
+            if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
+#endif
+            const uint64_t need = ple_table.table_bytes();
+            const auto available = strata::core::available_host_bytes();
+            uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
+            {
+                const auto& elay = strata::kernels::cpu::expert_layout();
+                for (int64_t l = 0; l < elay.n_layers; ++l)
+                    experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
+            }
+            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+                ple_table.close();
+                pio.mode = strata::kernels::PleIo::Mmap;
+                pio.lock = true;
+                pio.keepalive_ms = 0;
+                std::string ram_err;
+                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                    ple_auto_ram = true;
+                    ple_lock_by_policy = ple_table.locked();
+                    std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
+                                         "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
+                                         "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
+                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                 (double) *available / (1ull << 30));
+                } else {
+                    // Back to what was asked for; a table that cannot be mapped must not stop the engine.
+                    std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
+                                 ram_err.c_str());
+                    pio = direct_pio;
+                    if (!ple_table.open(o.ple_gguf, ple_open_err, pio)) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        ple_open_s = std::chrono::duration<double>(Clock::now() - tpl).count();   // (the print below comes after the join)
+        return 0;
+    };
+    std::thread ple_thread;
+    struct PleJoiner {
+        std::thread& t;
+        ~PleJoiner() { if (t.joinable()) t.join(); }   // an early return must not leave it running
+    } ple_joiner{ple_thread};
+    if (!o.ple_gguf.empty() && std::getenv("STRATA_PLE_OPEN_SYNC") == nullptr)
+        ple_thread = std::thread([&] { ple_open_rc = ple_open_fn(); });
     strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
         if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
@@ -6592,92 +6714,16 @@ int main(int argc, char** argv) {
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         return true;
     };
-    strata::kernels::PleTable ple_table;
-    bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
     std::function<bool()> ple_probe_later;   // this fork: the PLE probe after the expert arena's thread (see the probe)
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
-        strata::kernels::PleIoOptions pio;
-        pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
-        pio.lock = o.ple_io == "ram";
-        const auto tpl = Clock::now();
-        pio.max_inflight = (uint32_t) o.ple_inflight;
-        pio.cache_rows = (uint64_t) o.ple_row_cache;
-        pio.io_thread = !o.ple_sync_submit;
-        // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
-        // reads 50-150 ms after ~250 ms without a command.  STRATA_SSD_KEEPALIVE = ms without a read before one
-        // page is read anyway (default 100, 0 = off), STRATA_SSD_KEEPALIVE_WINDOW = seconds after the last row
-        // request that this goes on (default 60; then the SSD may sleep until the next request).
-        {
-            const char* ka = std::getenv("STRATA_SSD_KEEPALIVE");
-            const char* kw = std::getenv("STRATA_SSD_KEEPALIVE_WINDOW");
-            pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
-            pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
-            if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
-        }
-        if (!ple_table.open(o.ple_gguf, err, pio)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        if (ple_thread.joinable()) ple_thread.join();
+        else ple_open_rc = ple_open_fn();
+        if (ple_open_rc != 0) {
+            std::fprintf(stderr, "strata generate: %s\n", ple_open_err.c_str());
             return 1;
-        }
-        // 0.2.7 (R9700 measurement): keep the table resident in RAM when the PC can afford it.  The rows of a
-        // prompt token are random 90 B reads in a 28.8 GB table, so even a cached direct read pays ~100 us a
-        // token and a mapped read pays a minor fault a row.  Measured on p620 (R9700, IQ3_S, 8K prompt, 24576
-        // expert pairs of which 13207 resident): PLE block 845 ms direct / 451 ms mmap / 132 ms resident,
-        // prompt 2125 / 2368 / 2611 tok/s, and the answer md5 was identical in all three.  The RAM cost is the
-        // table itself; the policy needs 8 GiB of headroom on top of it (available_host_bytes accounts for
-        // cgroups and --memory-limit-mib), an explicit --ple-io always wins, and STRATA_PLE_AUTO_RAM=0 turns it off.
-        // The expert arena is filled AFTER this point and wants its own RAM (51 GiB for IQ3_S), so the table is admitted
-        // only when RAM holds table + arena + headroom (strata/core/ple_residency.hpp).  Measured on the 64 GB RTX 5070 PC
-        // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
-        // died with error 1453 (ERROR_WORKING_SET_QUOTA).
-        bool ple_auto_ram = false;
-        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
-            const strata::kernels::PleIoOptions direct_pio = pio;
-            const char* auto_ram = std::getenv("STRATA_PLE_AUTO_RAM");
-            bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
-#if defined(__APPLE__)
-            // Not on the Mac unless asked (STRATA_PLE_AUTO_RAM=1): unified memory with the experts mapped from the file cache.  M5 Max,
-            // IQ3_S, 3 interleaved pairs: with the 26.8 GiB table locked, a cold 4K prompt after decode work is 10.6% slower (-10.7 -10.6
-            // -10.0) than the same build with direct reads, the footprint is 42 GB against 15 and free memory dips to 19 GB against 46;
-            // decode is the same (+0.2..0.6% median, inside the spread).  The Mac had direct reads until sample_host_memory learned
-            // to read macOS RAM (the conversation cache fix), which let this policy fire there.
-            if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
-#endif
-            const uint64_t need = ple_table.table_bytes();
-            const auto available = strata::core::available_host_bytes();
-            uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
-            {
-                const auto& elay = strata::kernels::cpu::expert_layout();
-                for (int64_t l = 0; l < elay.n_layers; ++l)
-                    experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
-            }
-            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
-                ple_table.close();
-                pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = true;
-                pio.keepalive_ms = 0;
-                std::string ram_err;
-                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
-                    ple_auto_ram = true;
-                    ple_lock_by_policy = ple_table.locked();
-                    std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
-                                         "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
-                                         "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
-                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
-                                 (double) *available / (1ull << 30));
-                } else {
-                    // Back to what was asked for; a table that cannot be mapped must not stop the engine.
-                    std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
-                                 ram_err.c_str());
-                    pio = direct_pio;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                        return 1;
-                    }
-                }
-            }
         }
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
@@ -6744,10 +6790,11 @@ int main(int argc, char** argv) {
         // the memory guard credits the process's own mapped file pages back only when they are not locked (conversation_memory.hpp)
         strata::core::set_locked_own_file_bytes(ple_table.locked() ? ple_table.table_bytes() : 0);
         if (pio.lock)
-            std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s\n",
+            std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s%s%s\n",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                          ple_auto_ram ? "--ple-io ram chosen by the residency policy" : "--ple-io ram",
-                         std::chrono::duration<double>(Clock::now() - tpl).count());
+                         ple_open_s,
+                         ple_table.load_note().empty() ? "" : "; ", ple_table.load_note().c_str());
         if (pio.keepalive_ms > 0)
             std::fprintf(stderr, "strata generate: the SSD is kept awake while rows are read: one page of the table after "
                                  "%.0f ms without a read, until %.0f s after the last request "
@@ -7170,6 +7217,9 @@ int main(int argc, char** argv) {
     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
     // exact `Prefill::bytes_needed` as soon as it can.
     bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();   // (0.2.10: the auto cache sizing below can clear it, see AUTO NO-BORROW)
+    // bat2: VRAM (MiB, beside --vram-reserve-mib) the elastic K/V leaves free when it grows into free VRAM before it takes
+    // expert cache slots: the prompt path's own buffers + 3 GiB, set where they were priced (-1: always the cache first)
+    int64_t kvg_keep_mib = -1;
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
     // here - without it a `--no-prefill-borrow` split filled the cards and the draft head no longer fit)
@@ -8181,7 +8231,14 @@ int main(int argc, char** argv) {
                 if (rel.find("microsoft") != std::string::npos || rel.find("wsl") != std::string::npos) stream_card = false;
             }
 #endif
-            if (!o.kv_resident_given && stream_card && g.n_qsa_layers() > 0 && vmm_cache_ok && o.batch <= 1 &&
+            // bat2: with --batch too (each slot streams its own K/V through a window of its own, see the slot sessions
+            // below), so the slots' long contexts leave the expert cache alone (4 slots x 60K: their elastic K/V took
+            // 1,330 cache slots).  STRATA_BATCH_KV_STREAM=0: --batch keeps the elastic slot K/V.
+            const bool batch_stream_ok = o.batch <= 1 || [] {
+                const char* v = std::getenv("STRATA_BATCH_KV_STREAM");
+                return v == nullptr || v[0] != '0';
+            }();
+            if (!o.kv_resident_given && stream_card && g.n_qsa_layers() > 0 && vmm_cache_ok && batch_stream_ok &&
                 o.max_context >= 131072) {
                 const char* sv = std::getenv("STRATA_KV_STREAM");
                 const uint64_t installed = strata::platform::total_physical_memory();
@@ -8189,14 +8246,19 @@ int main(int argc, char** argv) {
                 const uint64_t experts = o.pack.empty() ? 0 : (uint64_t) std::filesystem::file_size(o.pack + "/experts.bin", fec);
                 const bool q8 = o.kv == "int8" || o.kv == "q4_0" || o.kv == "k8v4";
                 const uint64_t per_cell = (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * (q8 ? 2u : 4u) + 64u;
-                const uint64_t host_kv = (uint64_t) o.max_context * (uint64_t) g.n_qsa_layers() * per_cell;
+                // (each --batch slot keeps a host copy of its whole context too)
+                const int64_t slot_ctx = o.batch_max_context > 0 ? std::min<int64_t>(o.batch_max_context, o.max_context)
+                                                                 : o.max_context;
+                const uint64_t host_kv = ((uint64_t) o.max_context + (uint64_t) std::max(o.batch, 0) * (uint64_t) slot_ctx) *
+                                         (uint64_t) g.n_qsa_layers() * per_cell;
                 const bool ram_ok = !fec && experts > 0 && installed > experts + (32ull << 30) + host_kv;
                 if ((sv == nullptr || sv[0] != '0') && ram_ok) {
                     o.kv_resident = 32768;
                     strata::core::qsa_set_kv_resident(o.kv_resident);
                     std::fprintf(stderr, "strata generate: KV streaming by default (one GPU, %lld-token context, %.1f GiB "
-                                         "installed): --no-kv-stream keeps the whole K/V in VRAM\n",
-                                 (long long) o.max_context, (double) installed / 1073741824.0);
+                                         "installed%s): --no-kv-stream keeps the whole K/V in VRAM\n",
+                                 (long long) o.max_context, (double) installed / 1073741824.0,
+                                 o.batch > 1 ? ", each --batch slot too" : "");
                 }
             }
             // (--batch: the main session's K/V is elastic as without it; the batch slots carve theirs whole, with the
@@ -8485,6 +8547,36 @@ int main(int argc, char** argv) {
         if (kv_elastic_main && !slot_elastic && !slot_fresh) strata::core::qsa_set_kv_elastic(false, 0);
         if (slot_elastic) strata::core::qsa_set_kv_elastic(true, slot_kv_init);
         std::vector<int64_t> full_dev(16, 0);   // one slot's K/V at its whole context, per device
+        // bat2: with KV streaming every slot streams too, through a VRAM window of STRATA_BATCH_KV_RESIDENT cells a layer
+        // (default 16384, never above the main session's window): the slot's whole K/V in pinned RAM, only the blocks its
+        // selections name in VRAM (resolved per slot in the batch windows), so long slot contexts take no expert cache
+        const int64_t main_kv_resident = strata::core::qsa_kv_resident();
+        int64_t slot_kv_resident = 0;
+        if (main_kv_resident > 0) {
+            const char* v = std::getenv("STRATA_BATCH_KV_RESIDENT");
+            const int64_t asked = v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : 16384;
+            slot_kv_resident = std::max<int64_t>(std::min<int64_t>(asked, main_kv_resident),
+                                                 strata::core::qsa_kv_resident_min());
+            strata::core::qsa_set_kv_resident(slot_kv_resident);
+        }
+        // bat2 (small cards): the slot count from free VRAM.  Each slot's session is a few hundred MiB (8 slots: 2.2 GiB)
+        // that the expert cache would otherwise hold; on a card that cannot hold every expert anyway the slots stop at
+        // STRATA_BATCH_VRAM_SHARE (default 0.15) of the VRAM free before them (2 at least).  A card that holds every expert
+        // beside them keeps every slot asked for.  STRATA_BATCH_AUTO=0: the slots asked for, whatever they cost.
+        const bool slots_auto = stages.empty() && [] { const char* v = std::getenv("STRATA_BATCH_AUTO"); return v == nullptr || v[0] != '0'; }();
+        const double slots_share = [] { const char* v = std::getenv("STRATA_BATCH_VRAM_SHARE"); return v != nullptr && std::atof(v) > 0 ? std::atof(v) : 0.15; }();
+        const uint64_t slots_free0 = strata::core::device_free_bytes();
+        const uint64_t slots_experts = [&]() -> uint64_t {
+            std::error_code ec;
+            const uint64_t b = o.pack.empty() ? 0 : (uint64_t) std::filesystem::file_size(o.pack + "/experts.bin", ec);
+            return ec ? 0 : b;
+        }();
+        // what must stay beside the experts for all of them to be resident: the reserve, the drafters, buffers, the graphs
+        const uint64_t slots_beside = ((uint64_t) std::max(o.vram_reserve_mib, 0) << 20) + (1536ull << 20);
+        // the share is of what the engine may use: the free VRAM less --vram-reserve-mib (so a small card emulated
+        // with a large reserve gets the same cap as the real one)
+        const uint64_t slots_reserve = (uint64_t) std::max(o.vram_reserve_mib, 0) << 20;
+        const uint64_t slots_room0 = slots_free0 > slots_reserve ? slots_free0 - slots_reserve : 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
@@ -8496,6 +8588,21 @@ int main(int argc, char** argv) {
             const uint64_t bytes = strata::core::session_bytes(g, batch_slot_ctx, K, lo, hi);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
+                if (k == 0 && slots_auto && b >= 2 && slots_experts > 0) {
+                    const uint64_t now = strata::core::device_free_bytes();
+                    const uint64_t used = slots_free0 > now ? slots_free0 - now : 0;
+                    const uint64_t per = used / (uint64_t) b;
+                    if (now < slots_experts + slots_beside + per &&
+                        (double) (used + per) > slots_share * (double) slots_room0) {
+                        std::fprintf(stderr, "strata generate: --batch %d: %d slots - the card cannot hold every expert (%.2f GiB) "
+                                             "beside more, and the slots stop at %.0f%% of the %.2f GiB free before them "
+                                             "(%.2f GiB each; STRATA_BATCH_VRAM_SHARE, STRATA_BATCH_AUTO=0 keeps %d)\n",
+                                     o.batch, b, (double) slots_experts / 1073741824.0, 100.0 * slots_share,
+                                     (double) slots_room0 / 1073741824.0, (double) per / 1073741824.0, o.batch);
+                        fit = b;
+                        break;
+                    }
+                }
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
                 if (slot_elastic || fresh_here) strata::core::qsa_set_kv_elastic_owner(1 + b);
@@ -8533,6 +8640,15 @@ int main(int argc, char** argv) {
                                  "free\n", (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0,
                          (long long) batch_slot_ctx, batch_slot_ctx < o.max_context ? ", --batch-max-context" : "",
                          (double) fb / 1073741824.0);
+        }
+        if (main_kv_resident > 0) {
+            strata::core::qsa_set_kv_resident(main_kv_resident);
+            const bool streamed = !bslot_ss.empty() && !bslot_ss[0].empty() && g.n_qsa_layers() > 0 &&
+                                  bslot_ss[0][0]->qsa_states[bslot_ss[0][0]->qsa_primary()].kv_mode == 1;
+            std::fprintf(stderr, "strata generate: --batch: %s\n", streamed
+                ? ("each slot streams its K/V: " + std::to_string((long long) slot_kv_resident) +
+                   " cells a QSA layer in VRAM (STRATA_BATCH_KV_RESIDENT), the rest in pinned RAM").c_str()
+                : "the slots' context fits their KV window: not streamed");
         }
         batch_kv_elastic = (slot_elastic || slot_fresh) && !bslot_ss.empty() && !bslot_ss[0].empty();
         batch_kv_fresh = slot_fresh && batch_kv_elastic;
@@ -8854,7 +8970,7 @@ int main(int argc, char** argv) {
                 auto d = std::make_unique<strata::core::MtpDrafter>();
                 // STRATA_PIPED_MTP: the slot's proposal is drafted as an asynchronous chain (chain_launch), so the
                 // pipeline goes on while it runs: the chain graphs carry the forcing kernel (a no-op here)
-                if (piped_mtp) d->set_force_capture(true);
+                if (piped_mtp || batch_mtp_chain_env()) d->set_force_capture(true);   // (bat2: the serial windows' chains too)
                 // (mtp_first: the solo drafter is on the first stage's card, so slot b's is carved from its first-stage session)
                 strata::core::SessionState& slot_s = mtp_first ? *bslot_ss[0][(size_t) b] : *bslot_ss.back()[(size_t) b];
                 if (!d->load(o.mtp, draft_geometry, slot_s, o.spec, err, o.mtp_window, &mtp)) {
@@ -9276,7 +9392,7 @@ int main(int argc, char** argv) {
                                      "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
                              (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
                              (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
-            arena_ok_now = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, arena_cap_bytes,
+            arena_ok_now = arena_src.open(o.pack, g.n_layers, g.n_expert, arena_read_threads(), err, arena_cap_bytes,
                                           o.shared_expert_arena);
         }
         strata::core::pin_note_arena(arena_src.pinned_arena_bytes());
@@ -9900,6 +10016,7 @@ int main(int argc, char** argv) {
                              (long long) own_mib, (long long) o.prefill_chunk, fits ? "fit" : "do not fit", (long long) room_mib, o.vram_reserve_mib,
                              (long long) kKeepMib, fits ? ": no loan of cache slots" : ": the loan stays");
                 if (fits) {
+                    kvg_keep_mib = own_mib + kKeepMib;   // bat2: the elastic K/V may grow into free VRAM beyond this
                     o.no_prefill_borrow = true;
                     pf_borrow = false;
                     o.prefill_auto = false;
@@ -11925,9 +12042,21 @@ int main(int argc, char** argv) {
         if (need == 0) { if (kv_owner == 0) kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
         int64_t gave = 0, moved = 0;
+        // bat2: free VRAM first.  The cache held every expert and the card still had GBs free (the prompt path's own
+        // buffers fit beside them), yet each slot's K/V growth evicted experts (8 slots x 16K: 384 slots, 1.1% of a c=8
+        // window's routed entries on the CPU, 0.5 of 7.5 ms).  Chunks beyond kvg_keep_mib + the reserve come new;
+        // only the rest from the cache.  STRATA_KVG_FRESH_FIRST=0: the cache first, as before.
+        int64_t need_cache = need;
+        static const bool fresh_first = [] { const char* v = std::getenv("STRATA_KVG_FRESH_FIRST"); return v == nullptr || v[0] != '0'; }();
+        if (fresh_first && kvg.from_cache && kvg_keep_mib >= 0) {
+            const int64_t G = (int64_t) strata::core::vmm_granularity();
+            const int64_t room = (int64_t) strata::core::device_free_bytes() - ((kvg_keep_mib + o.vram_reserve_mib) << 20);
+            const int64_t fresh_ok = room > 0 && G > 0 ? room / G : 0;
+            need_cache = std::max<int64_t>(0, need - fresh_ok - (int64_t) kvg.spare.size()) + (int64_t) kvg.spare.size();
+        }
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
         // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
-        if (kvg.from_cache) {
+        if (kvg.from_cache && need_cache > 0) {
             strata::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = strata::core::vmm_granularity();
             std::vector<int32_t> owner;   // slot -> residency index
@@ -11949,7 +12078,7 @@ int main(int argc, char** argv) {
                 for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
                 return k;
             };
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
+            while ((int64_t) kvg.spare.size() + freeable() < need_cache && kvg.lo > kvg.floor) {
                 if (owner.empty()) {
                     owner.assign((size_t) xcache.slots(), -1);
                     for (size_t i = 0; i < host_res.size(); ++i)
@@ -12032,7 +12161,7 @@ int main(int argc, char** argv) {
                      (double) strata::core::qsa_kv_elastic_mapped_bytes(kv_owner) / 1073741824.0,
                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
-                     fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+                     fresh > 0 ? (need_cache < need ? " - and new VRAM (free beside the prompt buffers)" : " - and new VRAM, the cache being at its floor") : "");
         if (!ok)
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
@@ -14012,7 +14141,7 @@ int main(int argc, char** argv) {
                 slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
                 if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 &mtp) ||
-                    (piped_mtp && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
+                    ((piped_mtp || batch_mtp_chain_env()) && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP / bat2: the chain graphs
                     std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
@@ -18145,6 +18274,7 @@ int main(int argc, char** argv) {
                 bt_accepted += keep[active[a]] - 1;
             }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
+            std::vector<int> mtp_launched;   // bat2: slots whose MTP proposal chain is queued
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -18223,16 +18353,23 @@ int main(int argc, char** argv) {
                     // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                    // bat2 (STRATA_BATCH_MTP_CHAIN, default on): the proposal as an asynchronous chain (the piped path's
+                    // chain_launch), every slot's on its own drafter stream at once, collected after the loop - before,
+                    // each slot's draft() waited for its own chain (4 slots at 60K: 1.0 ms of a 9.5 ms window)
+                    const bool chain = batch_mtp_chain_env() && !piped_mtp;
                     if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
                                         ver.final_R_all() + (size_t) first[t] * stride,
                                         (size_t) nrow[t] * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                         slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                        !slot_mtp[(size_t) b]->draft(nrow[t], outb + first[t], pos[first[t]], keep[b] - 1,
-                                                    sl.draft.data(), err)) {
-                        std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                        (chain ? !slot_mtp[(size_t) b]->chain_launch(nrow[t], outb + first[t], pos[first[t]], keep[b] - 1,
+                                                                     nullptr, 0, 1, 0, err)
+                               : !slot_mtp[(size_t) b]->draft(nrow[t], outb + first[t], pos[first[t]], keep[b] - 1,
+                                                              sl.draft.data(), err))) {
+                        std::printf("ERR batch MTP slot %d: %s\n", b, err.empty() ? "the proposal's chain did not start" : err.c_str());
                         return false;
                     }
-                    sl.draft_ready = true;
+                    if (chain) mtp_launched.push_back(b);
+                    else sl.draft_ready = true;
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
@@ -18248,6 +18385,18 @@ int main(int argc, char** argv) {
                 sl.draft_ready = true;
             }
 #endif
+            for (const int b : mtp_launched) {   // bat2: the slots' proposal chains, launched together above
+                const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                int r;
+                while ((r = slot_mtp[(size_t) b]->chain_poll(err)) == 0) {}
+                if (r < 0) {
+                    std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                    return false;
+                }
+                BSlot& sl = bs[(size_t) b];
+                sl.draft[0] = slot_mtp[(size_t) b]->chain_tok()[0];
+                sl.draft_ready = true;
+            }
             std::fflush(stdout);
             bt_emit += msd(w2, Clock::now());
             if (adapt_run.th.joinable()) {
@@ -21351,13 +21500,31 @@ int main(int argc, char** argv) {
                 // stop for an admission.  The prompt writes the main session, the windows the slots' sessions; the prompt
                 // borrows no cache slots (--no-prefill-borrow), so the windows' experts stay where they are.  The same
                 // bytes are computed as in the serial form (a window's rows do not depend on what else is on the GPU).
-                static const bool conc1 = [] {
+                static const bool conc1 = [] {   // (default on: see the --serve --batch rule at start-up)
                     const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
-                    return v != nullptr && std::atoi(v) != 0;
+                    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
                 }();
+                // With the elastic K/V (kvg) the windows must not grow a slot's K/V while the reader runs (a growth
+                // takes cache slots and syncs the device): every decoding slot gets the cells of its whole reply
+                // first (bounded by the slot's context); if one cannot, the read is serial as before.
+                auto conc_kvg_ready = [&]() -> bool {
+                    if (!kvg.on) return true;
+                    if (!batch_kv_elastic) return true;
+                    for (int b = 0; b < (int) bs.size(); ++b) {
+                        const BSlot& sl = bs[(size_t) b];
+                        if (!sl.active) continue;
+                        const int64_t need = (int64_t) sl.ids.size() + std::max<int64_t>(0, sl.max_new - sl.produced) + 64;
+                        std::string ke;
+                        if (!slot_kv_fit(b, need, false, ke)) {
+                            std::fprintf(stderr, "strata batch: the concurrent read is serial (slot %d's K/V: %s)\n", b, ke.c_str());
+                            return false;
+                        }
+                    }
+                    return true;
+                };
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
-                        !req_imgs.empty() || kvg.on)
+                        !req_imgs.empty() || (kvg.on && !conc_kvg_ready()))
                         return run(q, r);
                     std::atomic<bool> done{false};
                     bool read_ok = false;
@@ -21752,10 +21919,20 @@ int main(int argc, char** argv) {
                     return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
                 }();
                 const bool pr_on = piped && pr_piece > 0;
+                // bat2 (opt-in): beside decoding slots on one GPU a piece is at most STRATA_BATCH_READ_PIECE tokens (unset / 0 =
+                // the buffers' chunk).  --prefill 16384, 4 x 60K read one after another beside decoding slots: 16K pieces
+                // stop the slots up to 1.14 s, 4K pieces 0.58 s - but the reads take 29.6 s instead of 21.0 (each run
+                // has a fixed cost), so it stays off by default.  A prompt read with no slot decoding keeps its chunk.
+                static const int64_t bat_piece = [] {
+                    const char* v = std::getenv("STRATA_BATCH_READ_PIECE");
+                    return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
+                }();
                 auto piece_now = [&]() -> int64_t {
-                    return pr_on ? strata::program::piped_read_piece(pr_piece, C)
-                                 : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
-                                                                     yield_chunks);
+                    int64_t p = pr_on ? strata::program::piped_read_piece(pr_piece, C)
+                                      : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
+                                                                          yield_chunks);
+                    if (!pr_on && !piped && stages.empty() && batch_on() && bat_piece > 0 && p > bat_piece) p = bat_piece;
+                    return p;
                 };
                 // the slots decode through the pipeline for budget_ms, drained before the next read
                 auto piped_decode = [&](double budget_ms, std::string& err) -> bool {

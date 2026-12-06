@@ -596,7 +596,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
+#ifdef STRATA_MMQ_I2F_MAGIC
+                    // exact int -> float for |v| < 2^22 (an int8 x int4 k16 sum is < 2^15): IADD + FADD instead of I2F
+                    const float c0 = __int_as_float(C[0].x[l] + 0x4B400000) - 12582912.0f;
+                    const float c1 = __int_as_float(C[1].x[l] + 0x4B400000) - 12582912.0f;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dB[l%2]*(c0*dA[n][l/2][k01/4 + 0] + c1*dA[n][l/2][k01/4 + 1]);
+#else
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += dB[l%2]*(C[0].x[l]*dA[n][l/2][k01/4 + 0] + C[1].x[l]*dA[n][l/2][k01/4 + 1]);
+#endif // STRATA_MMQ_I2F_MAGIC
                 }
             }
         }

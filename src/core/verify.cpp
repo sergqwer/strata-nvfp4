@@ -2374,9 +2374,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // launch, bitwise the three kernels (qsa_post_parity)
                 const bool kv_post = qb && st.kv_rot && st.kv_int8 && !st.kv_hybrid && !st.kv_q4 && dec_batch &&
                                      !g_no_batch_kv && !batch_rec_ && kv_rot_append_q8_usable((int) HD);
+                // bat2: a batch window's rows - each into its own slot's pools - the same rotation + INT8 append in one
+                // launch (kv_rot_append_q8_rows) instead of two rotations and a kv_append_q8_step per row.
+                // STRATA_BATCH_KV_ROWS=0: the per-row path.
+                static const bool kv_rows_env = [] { const char* e = std::getenv("STRATA_BATCH_KV_ROWS"); return !(e != nullptr && e[0] == '0'); }();
+                bool kv_post_rows = kv_rows_env && qb && batch_rec_ && te - tb <= KvQ8PoolsRows::kMax && kv_rot_append_q8_usable((int) HD);
+                for (int t = tb; kv_post_rows && t < te; ++t) {
+                    const QsaState& sx = slot_ss(t).qsa_states[qi];
+                    kv_post_rows = sx.kv_rot && sx.kv_int8 && !sx.kv_hybrid && !sx.kv_q4;
+                }
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
-                if (kv_post) {   // the rotation of K and V and the INT8 append: below, in one launch
+                if (kv_post || kv_post_rows) {   // the rotation of K and V and the INT8 append: below, in one launch
                 } else if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
@@ -2415,6 +2424,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
                                            kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                } else if (kv_post_rows) {
+                    KvQ8PoolsRows pr;
+                    for (int t = tb; t < te; ++t) {
+                        const QsaState& sx = slot_ss(t).qsa_states[qi];
+                        KvQ8PoolsRows::Row& r = pr.r[t - tb];
+                        r.k_q = sx.k_q; r.v_q = sx.v_q; r.k_scale = sx.k_scale; r.v_scale = sx.v_scale;
+                        r.table = sx.page_table; r.host = sx.host;
+                    }
+                    kv_rot_append_q8_rows(kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, pr, step_ + tb * kStepCount, kStepCount,
+                                          te - tb, s, cs);
                 } else
                 for (int t = tb; t < te; ++t) {
                     const QsaState& st = slot_ss(t).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
@@ -2472,8 +2491,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* v = std::getenv("STRATA_BATCH_ATTN_ROWS");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
+                // bat2: streamed slots (KV streaming per slot) take it too: the top-k over all rows, then each slot's
+                // selected blocks resolved into its own VRAM window (one resolve per slot over its consecutive rows, as
+                // the solo window resolves its n rows at once: a later row's misses never evict an earlier row's blocks
+                // before the attention), then the attention of all rows in one launch (STRATA_BATCH_STREAM_ROWS=0: the
+                // per-row resolve-then-attend loop)
+                static const bool stream_rows = [] {
+                    const char* v = std::getenv("STRATA_BATCH_STREAM_ROWS");
+                    return v == nullptr || v[0] != '0';
+                }();
                 bool rows_ok = batch_rec_ && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
-                for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
+                for (int t = tb; rows_ok && !stream_rows && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 if (rows_ok) {
                     const int n_rows = te - tb;
                     strata::kernels::QsaScoreRows sr;
@@ -2485,11 +2513,35 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         sr.dead[t - tb] = sx.idx_dead;
                         pr.p[t - tb] = qsa_attn_pools(sx);
                     }
+                    if (sel_long_)   // bat2: long rows - each row through the long-context scorer (DX on sm_120: the same ids)
+                        for (int t = tb; t < te; ++t)
+                            qsa_block_scores_long(sr.pooled[t - tb], sr.dead[t - tb], qidx_ + t * IQ * ID, step_ + t * kStepCount,
+                                                  1, max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs, -1);
+                    else
                     qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
                                           scores_ + (size_t) tb * max_blocks_, cs);
                     stamp(l, 11, grp);   // (STRATA_VERIFY_PROFILE: "scores+topk" = the scores here, "kv-resolve" = the top-k)
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows, max_blocks_, cap_,
                                    s, sel_ + (size_t) tb * cap_, cs);
+                    {   // each slot's rows (consecutive), every streamed slot's resolve in one launch (mode 1 only)
+                        const QsaState* rs[kVerifyMaxT];
+                        const int32_t* ri[kVerifyMaxT];
+                        const int32_t* rp[kVerifyMaxT];
+                        int64_t rn[kVerifyMaxT];
+                        int nr = 0;
+                        for (int t0 = tb; t0 < te;) {
+                            const QsaState& sx = slot_ss(t0).qsa_states[qi];
+                            int t1 = t0 + 1;
+                            while (t1 < te && &slot_ss(t1).qsa_states[qi] == &sx) ++t1;
+                            rs[nr] = &sx;
+                            ri[nr] = sel_ + (size_t) t0 * cap_;
+                            rp[nr] = step_ + t0 * kStepCount;
+                            rn[nr] = t1 - t0;
+                            ++nr;
+                            t0 = t1;
+                        }
+                        qsa_kv_resolve_multi(rs, ri, rp, rn, nr, *g_, cap_, cs);
+                    }
                     stamp(l, 12, grp);
                     qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
@@ -4701,8 +4753,9 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
-    sel_long_ = 0;   // batch rows: the one-CTA select
+    sel_long_ = batch_long_;   // bat2: the rows' scores through the long-context scorer past STRATA_SELECT_LONG_AT (else the rows kernel)
     const bool ok = record_window(S, cs_, rerr);
+    sel_long_ = 0;
     batch_rec_ = false;
     row_base_ = 0;
     cudaGraph_t graph = nullptr;
@@ -5339,6 +5392,12 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     refresh_ar();
+    // bat2: a window with a row at or past STRATA_SELECT_LONG_AT cells takes the long-context scorer (DX) for its rows
+    {
+        int64_t reach = 0;
+        for (int t = 0; t < S; ++t) reach = std::max<int64_t>(reach, pos[t] + 1);
+        batch_long_ = select_long_on() && reach >= select_long_at() ? 1 : 0;
+    }
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
     const auto key = bkey(rows, S, hbase);

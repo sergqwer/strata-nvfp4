@@ -78,14 +78,12 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
 
 // dec/int (STRATA_KV_POST): fwht256_kernel (kv_q4.cu) on a row of K or V, then kv_append_q8_kernel<true> on it - both
 // translation units without fast-math, as this one; one block per (row, K / V), 256 threads, the row in shared memory
-__global__ void __launch_bounds__(256) kv_rot_append_q8_kernel(float* __restrict__ kcur, float* __restrict__ vcur,
+__device__ __forceinline__ void kv_rot_append_q8_row(float* __restrict__ kcur, float* __restrict__ vcur,
         int8_t* __restrict__ k_q, int8_t* __restrict__ v_q, uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
         const int32_t* __restrict__ table, const int32_t* __restrict__ step, int step_stride, int kv_heads, int page_size,
-        KvHostPools host) {
+        const KvHostPools& host, int row, bool is_v) {
     constexpr int n_cols = 256;
     const int tid = threadIdx.x;
-    const int row = blockIdx.x;   // token * kv_heads + head
-    const bool is_v = blockIdx.y == 1;
     __shared__ float buf[n_cols];
     __shared__ float warp_max[8];
     float* grow = (is_v ? vcur : kcur) + (size_t) row * n_cols;
@@ -150,6 +148,24 @@ __global__ void __launch_bounds__(256) kv_rot_append_q8_kernel(float* __restrict
         (is_v ? host.v_q : host.k_q)[r * n_cols + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[r * groups + g] = sbits;
     }
+}
+
+__global__ void __launch_bounds__(256) kv_rot_append_q8_kernel(float* __restrict__ kcur, float* __restrict__ vcur,
+        int8_t* __restrict__ k_q, int8_t* __restrict__ v_q, uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
+        const int32_t* __restrict__ table, const int32_t* __restrict__ step, int step_stride, int kv_heads, int page_size,
+        KvHostPools host) {
+    kv_rot_append_q8_row(kcur, vcur, k_q, v_q, k_scale, v_scale, table, step, step_stride, kv_heads, page_size, host,
+                         (int) blockIdx.x, blockIdx.y == 1);
+}
+
+// bat2: the rows of a batch window, each token its own slot's pools (KvQ8PoolsRows): the per-row kernel's arithmetic,
+// row (token * kv_heads + head) in blockIdx.x as there; token t's rows read and write only its own pools and cells
+__global__ void __launch_bounds__(256) kv_rot_append_q8_rows_kernel(float* __restrict__ kcur, float* __restrict__ vcur,
+        const int32_t* __restrict__ step, int step_stride, int kv_heads, int page_size, KvQ8PoolsRows p) {
+    const int row = (int) blockIdx.x, tok = row / kv_heads;
+    const KvQ8PoolsRows::Row& r = p.r[tok];
+    kv_rot_append_q8_row(kcur, vcur, r.k_q, r.v_q, r.k_scale, r.v_scale, r.table, step, step_stride, kv_heads, page_size,
+                         r.host, row, blockIdx.y == 1);
 }
 
 // One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).  This is the gather
@@ -308,6 +324,19 @@ void kv_rot_append_q8(float* kcur, float* vcur, int8_t* k_q, int8_t* v_q, uint16
         kcur, vcur, k_q, v_q, k_scale, v_scale, page_table, step, step_stride, (int) s.n_head_kv, (int) s.page_size,
         host ? *host : KvHostPools{});
     check("kv_rot_append_q8 launch");
+}
+
+void kv_rot_append_q8_rows(float* kcur, float* vcur, const KvQ8PoolsRows& rows, const int32_t* step, int step_stride,
+                           int n_tok, const QsaShapes& s, void* stream) {
+    validate(s, "kv_rot_append_q8_rows");
+    if (n_tok < 1) return;
+    if (s.head_dim != 256 || n_tok > KvQ8PoolsRows::kMax) {
+        std::fprintf(stderr, "kv_q8: kv_rot_append_q8_rows: head_dim %lld / %d tokens not supported\n", (long long) s.head_dim, n_tok);
+        std::exit(1);
+    }
+    kv_rot_append_q8_rows_kernel<<<dim3((unsigned) (n_tok * s.n_head_kv), 2u), 256, 0, (cudaStream_t) stream>>>(
+        kcur, vcur, step, step_stride, (int) s.n_head_kv, (int) s.page_size, rows);
+    check("kv_rot_append_q8_rows launch");
 }
 
 void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_scale, const uint16_t* v_scale,
