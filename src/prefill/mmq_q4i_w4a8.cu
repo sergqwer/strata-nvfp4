@@ -14,6 +14,7 @@
 #define STRATA_MMQ_XPTR 1
 #define STRATA_MMQ_YPIPE 1
 #define STRATA_MMQ_XPREF 1   // the weight tile fetched one iteration ahead (mmq-load-tiles.cuh strata_xpref_nvfp4)
+#define STRATA_MMQ_COMPACT 1   // MoE: a block per live tile, the empty tiles of the max-rows grid at the end (mmq.cuh)
 #define mul_mat_q_switch_J strata_q4i_mul_mat_q_switch_J
 #define mul_mat_q_case strata_q4i_mul_mat_q_case
 

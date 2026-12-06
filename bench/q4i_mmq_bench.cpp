@@ -2,7 +2,8 @@
 // weights, outside the engine: Nsight Compute can profile it (the engine's gated launches hang under ncu), and a build's
 // kernel change is timed in seconds.  Prints the time per launch, TOPS and an FNV hash of the output (bitwise A/B).
 //
-//   q4i_mmq_bench [gu|down] [rows_per_expert=512] [experts=16] [iters=50]
+//   q4i_mmq_bench [gu|down] [rows_per_expert=512] [experts=16] [iters=50] [skew]
+//   skew: expert e gets R/4 .. 2R rows (a fixed pseudo-random spread, the launch grid from the largest)
 //   gu: [1024 x 2048] per expert (gate|up), down: [2048 x 512] - Qwen4-35B-A3B's experts.
 #include "strata/prefill/moe_mmq.hpp"
 
@@ -23,7 +24,11 @@ int main(int argc, char** argv) {
     const int n = argc > 3 ? std::atoi(argv[3]) : 16;
     const int iters = argc > 4 ? std::atoi(argv[4]) : 50;
     const int64_t rows = down ? 2048 : 1024, cols = down ? 512 : 2048;   // weight rows (outputs), K
-    const int64_t total = R * n;
+    const bool skew = argc > 5 && std::strcmp(argv[5], "skew") == 0;
+    std::vector<int64_t> cnt(n, R);
+    if (skew) { uint32_t h = 7; for (int e = 0; e < n; ++e) { h = h * 1664525u + 1013904223u; cnt[e] = R / 4 + (int64_t) ((h >> 8) % (uint32_t) (2 * R - R / 4 + 1)); } }
+    int64_t total = 0, maxr = 0;
+    for (int e = 0; e < n; ++e) { total += cnt[e]; maxr = cnt[e] > maxr ? cnt[e] : maxr; }
     const size_t blk = 36, bpr = (size_t) cols / 64, wbytes = (size_t) rows * bpr * blk;
 
     std::mt19937 rng(1234);
@@ -37,7 +42,8 @@ int main(int argc, char** argv) {
     std::vector<float> hx((size_t) total * cols);
     for (auto& v : hx) v = nd(rng);
     std::vector<int32_t> hb(n + 1), hid(total);
-    for (int e = 0; e <= n; ++e) hb[e] = (int32_t) (e * R);
+    hb[0] = 0;
+    for (int e = 0; e < n; ++e) hb[e + 1] = hb[e] + (int32_t) cnt[e];
     for (int64_t i = 0; i < total; ++i) hid[i] = (int32_t) i;
 
     uint8_t* dw = nullptr; float* dx = nullptr; void* dq = nullptr; int32_t *db = nullptr, *did = nullptr; float* dd = nullptr;
@@ -62,7 +68,7 @@ int main(int argc, char** argv) {
     strata::prefill::mmq::Context ctx;
     strata::prefill::mmq::Product p;
     p.w = dw; p.type = kQ4I; p.w_rows = rows; p.w_cols = cols; p.expert_bytes = wbytes; p.n = n;
-    p.xq = dq; p.bounds = db; p.ids = did; p.total_rows = total; p.max_rows = R; p.dst = dd; p.ld_dst = rows;
+    p.xq = dq; p.bounds = db; p.ids = did; p.total_rows = total; p.max_rows = maxr; p.dst = dd; p.ld_dst = rows;
     p.w_ptrs = wp.data();
     ctx.run(p, s);   // warm
     CK(cudaStreamSynchronize(s));
