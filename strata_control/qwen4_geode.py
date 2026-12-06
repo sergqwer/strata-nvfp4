@@ -30,6 +30,7 @@ CONFIG_UNCENSORED = "config/strata-qwen4-geode-q4i-uncensored.json"
 # path in REPO (and under MODEL_DIR) -> (bytes, sha256); tools/bundle_model.py --write turns it into model-files-qwen4.json
 FILES: dict[str, tuple[int, str]] = {
     "expert-profile-40x256.bin": (81944, "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c"),
+    "mmproj-Qwen4-35B-A3B-BF16.gguf": (902822112, "fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e"),
     "mtp/dense.bin": (67713024, "1585d34cfbaafbd4998f80c4d1ea3da65994a70ea97c35d5e9c0dd2e84b963c5"),
     "mtp/dense.txt": (1639, "25f1c58d5116948398598440d1e01f6cc779e34caddf68ef936be7f8170a386a"),
     "mtp/draft_vocab.bin": (235852, "25d7fd1670a2e0ec885868d1718d410a3baab03bceeacf0a156cf93ffe4e1ef4"),
@@ -89,6 +90,8 @@ class Plan:
     prefill: int
     vram_reserve_mib: int
     notes: list[str] = field(default_factory=list)
+    image_max_tokens: int = 4096    # a picture's tokens: the encoder borrows expert slots for it (~1.1 GiB at 4096), so
+    image_min_tokens: int = 3072    # smaller cards read pictures smaller and stay on the GPU path
 
 
 def _installed_ram_gib() -> float:
@@ -149,6 +152,10 @@ def plan(hw: Hardware) -> Plan:
         p = Plan(262144, "mtp", 2, 4096, 700)
     else:                           # 6 GB cards
         p = Plan(131072, "mtp", 2, 4096, 700)
+    if gib < 10:                    # 6 / 8 GB: a 4096-token picture finds no 1.1 GiB of free slots (the CPU reader is slow)
+        p.image_max_tokens, p.image_min_tokens = 1024, 512
+    elif gib < 14:                  # 12 GB
+        p.image_max_tokens, p.image_min_tokens = 2048, 1024
     if hw.ram_gib and hw.ram_gib < 48:
         notes.append("with less than 48 GB of RAM the n-gram table (20 GB) is read from the SSD as needed, not kept in RAM: "
                      "keep the model on an NVMe drive")
@@ -193,12 +200,18 @@ def run_config(p: Plan, *, uncensored: bool, model_dir: str = MODEL_DIR) -> dict
         "anthropic_thinking": "on_request",
         "log": "strata.log",
         "host": "127.0.0.1",
+        # pictures: the encoder (mmproj, BF16) runs inside the engine from pinned RAM and borrows expert slots while it
+        # reads one; strata-vision.exe is the CPU reader it falls back to
+        "vision": {"exe": "engine/strata-vision.exe", "mmproj": f"{model_dir}/mmproj-Qwen4-35B-A3B-BF16.gguf",
+                   "model": f"{model_dir}/qwen4-geode-q4i-dense.gguf", "gpu": False, "max_tokens": p.image_max_tokens,
+                   "min_tokens": p.image_min_tokens, "in_engine": True, "preload": True},
         "plan": {"context": p.context, "drafter": p.drafter, "spec": p.spec, "prefill": p.prefill,
-                 "vram_reserve_mib": p.vram_reserve_mib},
+                 "vram_reserve_mib": p.vram_reserve_mib, "image_max_tokens": p.image_max_tokens},
     }
 
 
 def describe(hw: Hardware, p: Plan) -> str:
     drafter = "DFlash2 (Auto, the MTP layer beside it)" if p.drafter == "dflash2" else f"the MTP layer, {p.spec} drafts a step"
     return (f"{hw.name or 'GPU'}: {hw.vram_mib / 1024:.0f} GB VRAM, compute {hw.cc / 10:.1f}, {hw.ram_gib:.0f} GB RAM -> "
-            f"context {p.context:,}, drafting with {drafter}, prompt chunks of {p.prefill:,}, {p.vram_reserve_mib} MiB of VRAM kept free")
+            f"context {p.context:,}, drafting with {drafter}, prompt chunks of {p.prefill:,}, pictures up to {p.image_max_tokens:,} "
+            f"tokens, {p.vram_reserve_mib} MiB of VRAM kept free")
