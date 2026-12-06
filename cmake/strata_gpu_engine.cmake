@@ -522,6 +522,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(q4i_mmq_bench EXCLUDE_FROM_ALL bench/q4i_mmq_bench.cpp)
     target_include_directories(q4i_mmq_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(q4i_mmq_bench PRIVATE strata_mmq strata_engine ${_strata_gpu_runtime_target})
+    add_executable(qsa_tile_attn_bench EXCLUDE_FROM_ALL bench/qsa_tile_attn_bench.cpp)   # the QSA tile attention on dumped inputs
+    target_include_directories(qsa_tile_attn_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_tile_attn_bench PRIVATE strata_engine ${_strata_gpu_runtime_target})
+    add_executable(qsa_topk_bench EXCLUDE_FROM_ALL bench/qsa_topk_bench.cpp)   # the block top-k on dumped scores
+    target_include_directories(qsa_topk_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_topk_bench PRIVATE strata_engine ${_strata_gpu_runtime_target})
+    add_executable(gdn_prefill_bench EXCLUDE_FROM_ALL bench/gdn_prefill_bench.cpp)   # one GDN layer, synthetic inputs
+    target_include_directories(gdn_prefill_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(gdn_prefill_bench PRIVATE strata_prefill strata_engine ${_strata_gpu_runtime_target})
   endif()
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
