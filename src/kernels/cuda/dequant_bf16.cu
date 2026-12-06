@@ -353,6 +353,35 @@ __global__ void dequant_q4i_kernel(const uint8_t* __restrict__ p, int64_t row_by
     }
 }
 
+// dequant_q4i_kernel with a thread per 16-value sub-block: the warp reads 8 consecutive blocks and writes their 512
+// consecutive values in 16-byte stores (a thread per 32 values wrote 2-byte values 64 bytes apart: ~150 GB/s).  The same
+// expression per value: the same bytes.  T of 2 or 4 bytes; out + r * ld 16-byte aligned (the launcher checks).
+template <typename T>
+__global__ void dequant_q4i_sub_kernel(const uint8_t* __restrict__ p, int64_t row_bytes, int64_t row0, int64_t rows,
+                                       int64_t spr, int64_t ld, T* __restrict__ out, const float* __restrict__ scale,
+                                       int n_scale) {
+    const int64_t g = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // sub-block index, spr = cols / 16 a row
+    if (g >= rows * spr) return;
+    const int64_t r = g / spr, c = g % spr;
+    const uint8_t* b = p + (row0 + r) * row_bytes + (c / 4) * 36;
+    const int s = (int) (c & 3);
+    const float gs = scale == nullptr ? 1.0f : scale[n_scale == 1 ? 0 : row0 + r];
+    const float d = strata::quant::q4i_e4m3_to_f32(b[s]) * gs;
+    uint32_t q[2];
+    q[0] = *(const uint32_t*) (b + 4 + 8 * s);   // blocks are 4-byte aligned (36 bytes)
+    q[1] = *(const uint32_t*) (b + 8 + 8 * s);
+    __align__(16) T v[16];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t qb = (q[j / 4] >> (8 * (j % 4))) & 0xFFu;
+        put(v, j, (float) ((int) (qb & 0x0F) - 8) * d);
+        put(v, j + 8, (float) ((int) (qb >> 4) - 8) * d);
+    }
+    uint4* o = (uint4*) (out + r * ld + c * 16);
+#pragma unroll
+    for (int k = 0; k < (int) (16 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
+}
+
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
     case 99: block_elems = 64; block_bytes = 36; return true;   // Q4I
@@ -389,7 +418,14 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         int ns = 0;
         const float* sc = native_q4i_scale(blocks, &ns);
         if (sc != nullptr && ns != 1 && row0 + rows > ns) { std::fprintf(stderr, "dequant: a Q4I scale of %d rows\n", ns); std::exit(1); }
-        dequant_q4i_kernel<T><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out, sc, ns);
+        if ((reinterpret_cast<uintptr_t>(out) & 15) == 0 && (ld * (int64_t) sizeof(T)) % 16 == 0 &&
+            (reinterpret_cast<uintptr_t>(blocks) & 3) == 0 && (row_bytes & 3) == 0) {
+            const int64_t spr = cols / 16;
+            dequant_q4i_sub_kernel<T><<<(unsigned) ((rows * spr + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, spr, ld,
+                                                                                          out, sc, ns);
+        } else {
+            dequant_q4i_kernel<T><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out, sc, ns);
+        }
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
