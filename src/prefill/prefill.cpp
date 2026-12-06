@@ -4209,23 +4209,28 @@ struct ChainTimer {
     }
 };
 // per thread (a capture is the thread's own); an exec belongs to the device it was made on
-thread_local ChainGraph g_graph_idx{"QSA indexer"}, g_graph_fp4{"FP4 expert"}, g_graph_mmq{"expert group", true};
-thread_local ChainTimer g_time_idx, g_time_fp4, g_time_mmq;
+// function-local, built on first use: a namespace-scope thread_local with a dynamic initializer runs in every thread's TLS
+// callback, also in a thread a profiler injects before the CRT starts (nsys crashed the engine in __dyn_tls_init)
+struct ChainState {
+    ChainGraph graph_idx{"QSA indexer"}, graph_fp4{"FP4 expert"}, graph_mmq{"expert group", true};
+    ChainTimer time_idx, time_fp4, time_mmq;
+};
+static ChainState& chains() { thread_local ChainState s; return s; }
 // the FP4 expert chain of one group (fp4g::run_group: gate/up, the H quantizer, down) through STRATA_PF_GRAPH bit 2
 template <typename F> int fp4_graphed(cudaStream_t s, F&& call) {
     int r = 0;
     cudaStreamCaptureStatus cs_st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cs_st) == cudaSuccess && cs_st != cudaStreamCaptureStatusNone) return call();   // the group's graph
-    g_time_fp4.begin(s);
-    if (pf_graph_mode() & 2) g_graph_fp4.run(s, [&] { r = call(); return true; });
+    chains().time_fp4.begin(s);
+    if (pf_graph_mode() & 2) chains().graph_fp4.run(s, [&] { r = call(); return true; });
     else r = call();
-    g_time_fp4.end(s);
+    chains().time_fp4.end(s);
     return r;
 }
 void chain_report(long long n) {
     for (int k = 0; k < 3; ++k) {
-        ChainTimer& t = k == 2 ? g_time_mmq : k ? g_time_fp4 : g_time_idx;
-        ChainGraph& g = k == 2 ? g_graph_mmq : k ? g_graph_fp4 : g_graph_idx;
+        ChainTimer& t = k == 2 ? chains().time_mmq : k ? chains().time_fp4 : chains().time_idx;
+        ChainGraph& g = k == 2 ? chains().graph_mmq : k ? chains().graph_fp4 : chains().graph_idx;
         if (!t.on) continue;
         t.fold();
         std::fprintf(stderr, "strata prefill chain: %lld tokens: %s %lld chains, GPU %.1f ms, host %.1f ms; graph %s: "
@@ -5681,9 +5686,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     return true;
                     };
-                    g_time_idx.begin(m.cs);
-                    if (!(idx_graph ? g_graph_idx.run(m.cs, sel_loop) : sel_loop())) return false;
-                    g_time_idx.end(m.cs);
+                    chains().time_idx.begin(m.cs);
+                    if (!(idx_graph ? chains().graph_idx.run(m.cs, sel_loop) : sel_loop())) return false;
+                    chains().time_idx.end(m.cs);
 #if !defined(STRATA_GPU_METAL)
                     if (i8_ok && strata::kernels::qsa_i8_check_on()) qsa_i8_check_report(qsa_index, p0, T, m.cs);
 #endif
@@ -7484,9 +7489,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     }
                                     return true;
                                     };
-                                    g_time_mmq.begin(m.cs);
-                                    const bool rg_ok = (pf_graph_mode() & 4) != 0 && !pt.on ? g_graph_mmq.run(m.cs, ranges) : ranges();
-                                    g_time_mmq.end(m.cs);
+                                    chains().time_mmq.begin(m.cs);
+                                    const bool rg_ok = (pf_graph_mode() & 4) != 0 && !pt.on ? chains().graph_mmq.run(m.cs, ranges) : ranges();
+                                    chains().time_mmq.end(m.cs);
                                     if (!rg_ok) return false;
                                     if (in_place) {   // the group's ring slots, read by now: ONE event releases them (as below)
                                         if (gg_nslots > 0) {
@@ -8142,7 +8147,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     }
 #endif
-    if (g_time_idx.on || g_time_fp4.on || g_time_mmq.on) {   // pf-graph: STRATA_PF_CHAIN_TIME
+    if (chains().time_idx.on || chains().time_fp4.on || chains().time_mmq.on) {   // pf-graph: STRATA_PF_CHAIN_TIME
         cudaStreamSynchronize(m.cs);
         chain_report((long long) n);
     }
