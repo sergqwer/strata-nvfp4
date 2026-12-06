@@ -170,6 +170,12 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             total = std::max(total, t.off + t.bytes);
         }
     }
+    // STRATA_DF2_CAUSAL=1 (opt-in): the block rows see only the block keys up to their own (RadixArk's config says is_causal, qwengine masks so); on
+    // Qwen4 / Geode q4i it measured a wash (code +0.1..0.2 tokens a round, en -0.2, think_high -0.1), so the default stays the full block
+    {
+        const char* e = std::getenv("STRATA_DF2_CAUSAL");
+        kernels::df2_attention_set_causal(e != nullptr && e[0] == '1');
+    }
     // Flash-Next's drafter (2560, 32 / 8 heads) and Qwen4-35B-A3B's (2048, 16 / 2): query heads in groups of 4 per K/V head (df2_attention),
     // hidden a multiple of 512 up to 3072 (the GEMM's step, df2_conv_rms_quant)
     if (tensors_.empty() || NH_ % 4 != 0 || NKV_ <= 0 || NH_ % NKV_ != 0 || (NH_ / NKV_) % 4 != 0 || NH_ > 32 || HD_ != 128 || rank_ != 256 ||

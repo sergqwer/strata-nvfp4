@@ -20,6 +20,7 @@ namespace {
 constexpr int HD = kDf2Hd;
 int g_gemm_variant = 0;   // bench only (df2_gemm_variant)
 int g_attn_variant = 0;   // bench only (df2_attention_variant)
+bool g_attn_causal = false;   // df2_attention_set_causal: the block rows see only the block keys up to their own (RadixArk's Qwen4 drafter)
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -120,7 +121,7 @@ constexpr int PS = 36;    // stride of the transposed probabilities P[key][query
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
-                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv) {
+                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
     // a block = a group of kDf2Gqa query heads (blockIdx.x) and the K/V head they read: Flash-Next 32 / 8 (group = K/V head),
     // Qwen4-35B-A3B's drafter 16 / 2 (4 groups, two per K/V head)
     __shared__ __align__(16) float Qs[32 * AS];
@@ -214,6 +215,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
                     const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
                     bool ok = k < nkeys;
                     if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];   // s + row - j < window, and the slot holds that row
+                    else if (ok && causal) ok = k - nctx <= row;   // a causal drafter: block key b is seen by rows >= b
                     Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
                 }
         }
@@ -958,12 +960,14 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
     check("copy_rows");
 }
 
+void df2_attention_set_causal(bool on) { g_attn_causal = on; }
+
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch, int nh, int nkv) {
     if (nh % kDf2Gqa != 0 || nkv <= 0 || nh % nkv != 0 || (nh / nkv) % kDf2Gqa != 0 || nh / kDf2Gqa > kDf2Kv)
         throw std::invalid_argument("df2_attention: query / K/V heads not in groups of 4 (at most 32 query heads)");
     const int ngr = nh / kDf2Gqa;   // query-head groups (Flash-Next: 8 = its K/V heads)
-    attn_part_kernel<<<dim3(ngr, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, nh, nkv);
+    attn_part_kernel<<<dim3(ngr, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, nh, nkv, g_attn_causal);
     check("attn_part");
     attn_merge_kernel<<<ngr * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
     check("attn_merge");
