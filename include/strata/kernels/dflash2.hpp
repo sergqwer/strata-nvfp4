@@ -29,6 +29,7 @@ constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
+constexpr int kDf2AttnPartsMax = 65;   ///< CUDA / HIP df2_attention: the most key chunks (32 keys each by default): the partials hold kDf2AttnPartsMax x 8 x 32 x 130 floats
 constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
 constexpr int kDf2TopK = 16;
 constexpr int kDf2TopBlocks = 64;      ///< partial top-k blocks per row (a block holds at most 4096 logits)
