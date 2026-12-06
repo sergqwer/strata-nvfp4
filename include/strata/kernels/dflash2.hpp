@@ -8,8 +8,20 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
+
+/// Where the verifier and the prompt path take a target layer's tap (STRATA_DF2_TAP=read|mean).  read: layer l + 1's attention
+/// hyper-connection read output (`mixed`, the mixer's input: per-stream RMSNorm x hc_norm, sigmoid-gated, mean of the streams), the
+/// capture SGLang trained RadixArk's Qwen4 drafter on (qwengine src/model/forward.cpp Forward::layer, Apache-2.0: dflash_capture_tap of
+/// attn_gr's mix at target_layer_ids[s] + 1).  mean: the plain mean of layer l's output streams (the fork's Flash-Next choice).
+/// Default: read for Qwen4 (n_embd 2048), mean otherwise.
+inline bool df2_tap_at_read(int64_t n_embd) {
+    static const int env = [] { const char* v = std::getenv("STRATA_DF2_TAP"); return v == nullptr ? -1 : std::strcmp(v, "read") == 0 ? 1 : 0; }();
+    return env >= 0 ? env == 1 : n_embd == 2048;
+}
 
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
 constexpr int kDf2Kv = 8;              ///< K/V heads
@@ -17,6 +29,7 @@ constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
+constexpr int kDf2AttnPartsMax = 65;   ///< CUDA / HIP df2_attention: the most key chunks (32 keys each by default): the partials hold kDf2AttnPartsMax x 8 x 32 x 130 floats
 constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
 constexpr int kDf2TopK = 16;
 constexpr int kDf2TopBlocks = 64;      ///< partial top-k blocks per row (a block holds at most 4096 logits)
@@ -46,6 +59,10 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
                    int q_heads = 32, int kv_heads = 8);   ///< heads: Flash-Next 32 / 8; any q_heads <= 32 in groups of 4 per K/V head (Qwen4's drafter 16 / 2)
+
+/// The block rows' mask in df2_attention from now on (graphs capture it): false (the default, incoai's Flash-Next drafter) = every row sees all 8 block
+/// keys; true (RadixArk's Qwen4 drafter, config is_causal; qwengine dflash.cu sec. 7 my_hi = p_q) = row i sees block keys 0..i.  CUDA / HIP only.
+void df2_attention_set_causal(bool on);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):

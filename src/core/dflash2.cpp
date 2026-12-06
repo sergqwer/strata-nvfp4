@@ -170,6 +170,12 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             total = std::max(total, t.off + t.bytes);
         }
     }
+    // STRATA_DF2_CAUSAL=1 (opt-in): the block rows see only the block keys up to their own (RadixArk's config says is_causal, qwengine masks so); on
+    // Qwen4 / Geode q4i it measured a wash (code +0.1..0.2 tokens a round, en -0.2, think_high -0.1), so the default stays the full block
+    {
+        const char* e = std::getenv("STRATA_DF2_CAUSAL");
+        kernels::df2_attention_set_causal(e != nullptr && e[0] == '1');
+    }
     // Flash-Next's drafter (2560, 32 / 8 heads) and Qwen4-35B-A3B's (2048, 16 / 2): query heads in groups of 4 per K/V head (df2_attention),
     // hidden a multiple of 512 up to 3072 (the GEMM's step, df2_conv_rms_quant)
     if (tensors_.empty() || NH_ % 4 != 0 || NKV_ <= 0 || NH_ % NKV_ != 0 || (NH_ / NKV_) % 4 != 0 || NH_ > 32 || HD_ != 128 || rank_ != 256 ||
@@ -258,7 +264,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
               dev(&xc_, B * N_) && dev(&dyn_, B * (size_t) dynw()) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
-              dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
+              dev(&part_, (size_t) kernels::kDf2AttnPartsMax * 8 * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     ok = ok && dev(&landing_, (size_t) kRows * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);

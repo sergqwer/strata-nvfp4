@@ -44,8 +44,8 @@ int main(int argc, char** argv) {
     cudaMalloc((void**) &cb, (size_t) 1000 * 256 * 2);
     cudaMemset(cb, 0, (size_t) 1000 * 256 * 2);
     float* part;
-    cudaMalloc((void**) &part, (size_t) kDf2MaxChunks * 8 * 32 * 130 * 4);
-    cudaMemset(part, 0, (size_t) kDf2MaxChunks * 8 * 32 * 130 * 4);
+    cudaMalloc((void**) &part, (size_t) kDf2AttnPartsMax * 8 * 32 * 130 * 4);
+    cudaMemset(part, 0, (size_t) kDf2AttnPartsMax * 8 * 32 * 130 * 4);
     uint8_t* w;
     cudaMalloc((void**) &w, (size_t) 640 * N * 34 / 32);
     cudaMemset(w, 1, (size_t) 640 * N * 34 / 32);

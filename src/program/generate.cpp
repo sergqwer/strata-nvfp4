@@ -104,6 +104,7 @@
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
 #include "strata/core/draft_cap.hpp"
+#include "strata/kernels/dflash2.hpp"
 #endif
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kva.hpp"
@@ -13878,12 +13879,13 @@ int main(int argc, char** argv) {
             dland.nt.assign((size_t) n_stages, 0);
             dland.slot0.assign((size_t) n_stages, 0);
             dland.reached.assign((size_t) n_stages, 0);
+            const int ro = strata::kernels::df2_tap_at_read(g.n_embd) ? 1 : 0;   // STRATA_DF2_TAP=read: the stage that runs layer l + 1 owns tap l
             for (int k = 0; k < n_stages; ++k) {
                 const int64_t lb = k == 0 ? 0 : split_at[(size_t) k - 1], le = k + 1 < n_stages ? split_at[(size_t) k] : nl;
                 for (int l : df2.tap_layers()) {
                     if (l < 0 || l >= nl - 1) continue;
-                    if (l < lb) ++dland.slot0[(size_t) k];
-                    else if (l < le) ++dland.nt[(size_t) k];
+                    if (l + ro < lb) ++dland.slot0[(size_t) k];
+                    else if (l + ro < le) ++dland.nt[(size_t) k];
                 }
             }
             const strata::core::OnDevice on_d(df2.device());
@@ -16997,6 +16999,27 @@ int main(int argc, char** argv) {
                     std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                     wlist += wb;
+                }
+                // STRATA_WINDOW_BENCH=N (measurement only): N more windows per width with distinct tokens per row (so the rows route to different experts, as
+                // real drafts do), the average ms per width at 2 decimals; the session is zeroed after it as after the warm-up
+                static const int wbench = [] { const char* v = std::getenv("STRATA_WINDOW_BENCH"); return v != nullptr ? std::atoi(v) : 0; }();
+                if (wok && wbench > 0) {
+                    std::string blist;
+                    for (int t = 1; t <= o.spec && wok; ++t) {
+                        if (!((lookup_size_mask(o) >> t) & 1u)) continue;
+                        double ms = 0;
+                        for (int k = 0; k < wbench + 2 && wok; ++k) {
+                            for (int r = 0; r < t; ++r) wtok[(size_t) r] = (int32_t) (1000 + ((k * 8 + r) * 7919) % 150000);
+                            const Clock::time_point t0 = Clock::now();
+                            drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
+                            wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                            if (k >= 2) ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                        }
+                        char wb[48];
+                        std::snprintf(wb, sizeof wb, " %d:%.2f", t, ms / wbench);
+                        blist += wb;
+                    }
+                    std::fprintf(stderr, "strata serve: STRATA_WINDOW_BENCH: ms per width%s (%d windows each, distinct tokens)\n", blist.c_str(), wbench);
                 }
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);

@@ -727,7 +727,8 @@ private:
     bool tap_batch_ = false;                      ///< set_batch_taps
     std::vector<int> tap_req_;                    ///< set_taps
     std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based, completed outputs)
-    std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
+    std::vector<int> tap_slot_;                   ///< the layer that takes a tap (l, or l + 1 with tap_read_) -> slot in tap_layers_, or -1
+    bool tap_read_ = false;                       ///< STRATA_DF2_TAP=read: taps are layer l + 1's attention read output (kernels/dflash2.hpp)
     float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
     cudaStream_t tap_cs_ = nullptr;               ///< gather_taps: this stage's copies of its taps (lazily created on device_)

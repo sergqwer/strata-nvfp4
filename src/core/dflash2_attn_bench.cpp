@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     cudaMalloc((void**) &vr, (size_t) ring * 1024 * 4);
     cudaMalloc((void**) &kb, 8 * 1024 * 4);
     cudaMalloc((void**) &vb, 8 * 1024 * 4);
-    cudaMalloc((void**) &part, (size_t) kDf2MaxChunks * 8 * 32 * 130 * 4);
+    cudaMalloc((void**) &part, (size_t) kDf2AttnPartsMax * 8 * 32 * 130 * 4);
     cudaMalloc((void**) &out, 8 * 32 * 128 * 4);
     float* xdb;
     cudaMalloc((void**) &xdb, 8 * 128 * 4);
