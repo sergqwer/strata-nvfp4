@@ -6472,6 +6472,11 @@ int main(int argc, char** argv) {
             const strata::kernels::PleIoOptions direct_pio = pio;
             const char* auto_ram = std::getenv("STRATA_PLE_AUTO_RAM");
             bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
+            // strata-nvfp4 0.2.15-nvfp4.8: a shape build (Qwen4-35B-A3B) reads the n-gram table from the SSD unless asked
+            // (STRATA_PLE_AUTO_RAM=1 here, or --ple-io ram): the RTX 4060 Laptop ran as fast with 18 GiB more RAM free; on the
+            // RTX 5090 decode is 1-3% slower and the first cold 16K chunks ~18%, the 512K prompt 0.5% (release notes)
+            if constexpr (strata::core::kCompiledGeometry.n_embd != 2560)
+                allowed = auto_ram != nullptr && auto_ram[0] != '\0' && auto_ram[0] != '0';
 #if defined(__APPLE__)
             // Not on the Mac unless asked (STRATA_PLE_AUTO_RAM=1): unified memory with the experts mapped from the file cache.  M5 Max,
             // IQ3_S, 3 interleaved pairs: with the 26.8 GiB table locked, a cold 4K prompt after decode work is 10.6% slower (-10.7 -10.6

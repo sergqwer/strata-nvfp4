@@ -159,8 +159,10 @@ def plan(hw: Hardware) -> Plan:
             p.context = 262144
     if ram < 36:                    # the engine's low-RAM mode: pictures on the CPU reader
         p.image_max_tokens, p.image_min_tokens = 1024, 512
-        notes.append("with less than 36 GB of RAM the engine keeps only the experts the card does not hold in RAM, the n-gram "
-                     "table is read from the SSD and pictures are read on the CPU: keep the model on an NVMe drive")
+        notes.append("with less than 36 GB of RAM the engine keeps only the experts the card does not hold in RAM and pictures "
+                     "are read on the CPU")
+    notes.append("the n-gram table (20 GB) is read from the SSD as needed (keep the model on an NVMe drive); "
+                 "\"--ple-io\", \"ram\" in the run config's args keeps it in RAM instead")
     if p.context > TRAINED_CONTEXT:
         notes.append(f"context {p.context:,} tokens: past the {TRAINED_CONTEXT:,} the model was trained on, as the GGUF allows")
     p.notes = notes
