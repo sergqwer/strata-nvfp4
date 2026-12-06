@@ -991,8 +991,19 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     int * ycur = tile_y;      // the tile vec_dot reads next (two pointers swapped, no indexed array: no stack)
     int * ynext = tile_y_b;
     if (kb0_start < kb0_stop) y_issue(ycur, y_src(kb0_start, 0));
+#ifdef STRATA_MMQ_XPREF
+    // the weight tile's global loads one iteration ahead, in registers (strata_xpref_nvfp4)
+    strata_xpref_nvfp4<type, J, fallback> xpf;
+    if (kb0_start < kb0_stop) xpf.fetch(x, offset_x + kb0_start, tile_x_max_i, stride_row_x);
+#endif // STRATA_MMQ_XPREF
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+#ifdef STRATA_MMQ_XPREF
+        static_assert(type == GGML_TYPE_NVFP4, "STRATA_MMQ_XPREF: the NVFP4-block instance only");
+        xpf.store(tile_x);
+        if (kb0 + blocks_per_iter < kb0_stop) xpf.fetch(x, offset_x + kb0 + blocks_per_iter, tile_x_max_i, stride_row_x);
+#else
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+#endif // STRATA_MMQ_XPREF
 #pragma unroll
         for (int p = 0; p < nph; ++p) {
             if (!live(kb0, p)) continue;
@@ -1116,6 +1127,84 @@ static thread_local strata_mmq_xptr strata_mmq_xp_host = {};
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
+// Strata (STRATA_MMQ_COMPACT): a MoE launch's stream-k index space without the empty tiles of the max-rows grid.  The
+// live tiles keep the stream-k order (jt fastest, then the expert, then the weight row tile); the kernel and its fixup
+// both walk this space, so the work splits evenly over the blocks however unequal the experts are.
+struct strata_mmq_tiles {
+    int per_it;    // live column tiles of all experts (one weight row tile)
+    int total;     // tiles in the index space
+    bool compact;
+};
+#ifdef STRATA_MMQ_COMPACT
+#define STRATA_MMQ_TILES_SMEM __shared__ int s_mmq_pref[33];
+#else
+#define STRATA_MMQ_TILES_SMEM
+#endif // STRATA_MMQ_COMPACT
+template <int J>
+static __device__ __forceinline__ strata_mmq_tiles strata_mmq_tiles_init(
+        int * s_pref, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+        const uint3 nchannels_y, const uint3 nsamples_y, const uint3 ntx, const int nty) {
+    strata_mmq_tiles t{0, (int) (nsamples_y.z*nchannels_y.z*ntx.z*nty), false};
+#ifdef STRATA_MMQ_COMPACT
+    // stream-k launches only (the host's tiling launch has a block per tile of the max-rows grid: kept as it is)
+    if (ids_dst && nchannels_y.z <= 32 && nsamples_y.z == 1 && gridDim.x != (unsigned) t.total) {
+        if (threadIdx.y == 0) {   // one warp: the experts' live tiles in parallel, an inclusive scan
+            const int z = threadIdx.x;
+            int c = z < (int) nchannels_y.z ? (expert_bounds[z + 1] - expert_bounds[z] + J - 1) / J : 0;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int v = __shfl_up_sync(0xffffffffu, c, o);
+                if (z >= o) c += v;
+            }
+            if (z == 0) s_pref[0] = 0;
+            if (z < (int) nchannels_y.z) s_pref[z + 1] = c;
+        }
+        __syncthreads();
+        t.per_it = s_pref[nchannels_y.z];
+        t.total = nty * t.per_it;
+        t.compact = true;
+    }
+#else
+    GGML_UNUSED(s_pref); GGML_UNUSED(ids_dst); GGML_UNUSED(expert_bounds);
+#endif // STRATA_MMQ_COMPACT
+    return t;
+}
+// tile index -> (it, wt, zt, jt)
+static __device__ __forceinline__ void strata_mmq_tile_decode(
+        const strata_mmq_tiles & t, const int * s_pref, int tile, const uint3 ntx, const uint3 nchannels_y,
+        const uint3 nsamples_y, int & it, int & wt, int & zt, int & jt) {
+#ifdef STRATA_MMQ_COMPACT
+    if (t.compact) {
+        it = tile / t.per_it;
+        const int r = tile - it * t.per_it;
+        int z = 0;
+        while (z + 1 < (int) nchannels_y.z && s_pref[z + 1] <= r) {
+            ++z;
+        }
+        zt = z;
+        jt = r - s_pref[z];
+        wt = 0;
+        return;
+    }
+#else
+    GGML_UNUSED(t); GGML_UNUSED(s_pref);
+#endif // STRATA_MMQ_COMPACT
+    uint2 tmp2 = fast_div_modulo(tile, ntx);
+    jt = tmp2.y;
+    int tmp = tmp2.x;
+    tmp2 = fast_div_modulo(tmp, nchannels_y);
+    zt = tmp2.y;
+    tmp = tmp2.x;
+    tmp2 = fast_div_modulo(tmp, nsamples_y);
+    wt = tmp2.y;
+    it = tmp2.x;
+}
+#ifdef STRATA_MMQ_COMPACT
+#define STRATA_MMQ_SPREF s_mmq_pref
+#else
+#define STRATA_MMQ_SPREF nullptr
+#endif // STRATA_MMQ_COMPACT
+
 template <ggml_type type, int J, bool fallback>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback), ggml_cuda_mmq_get_occupancy(type, J, fallback))
 static __global__ void mul_mat_q(
@@ -1232,8 +1321,10 @@ static __global__ void mul_mat_q(
     constexpr int blocks_per_iter = ITER_K / qk;
 
     // kbc == k block continuous, current index in continuous ijk space.
-    int kbc      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
-    int kbc_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
+    STRATA_MMQ_TILES_SMEM
+    const strata_mmq_tiles tiles = strata_mmq_tiles_init<J>(STRATA_MMQ_SPREF, ids_dst, expert_bounds, nchannels_y, nsamples_y, ntx, nty);
+    int kbc      = int64_t(blockIdx.x)    *(int64_t(tiles.total)*blocks_per_ne00.z) / gridDim.x;
+    int kbc_stop = int64_t(blockIdx.x + 1)*(int64_t(tiles.total)*blocks_per_ne00.z) / gridDim.x;
 
     kbc      -= fastmodulo(kbc,      blocks_per_ne00) % blocks_per_iter;
     kbc_stop -= fastmodulo(kbc_stop, blocks_per_ne00) % blocks_per_iter;
@@ -1242,16 +1333,8 @@ static __global__ void mul_mat_q(
     int kb0_start = fastmodulo(kbc, blocks_per_ne00);
     int kb0_stop  = min(blocks_per_ne00.z, uint32_t(kb0_start + kbc_stop - kbc));
     while (kbc < kbc_stop && kb0_stop == int(blocks_per_ne00.z)) {
-        int tmp = fastdiv(kbc, blocks_per_ne00);
-        uint2 tmp2 = fast_div_modulo(tmp, ntx);
-        const int jt = tmp2.y;
-        tmp = tmp2.x;
-        tmp2 = fast_div_modulo(tmp, nchannels_y);
-        const int zt = tmp2.y;
-        tmp = tmp2.x;
-        tmp2 = fast_div_modulo(tmp, nsamples_y);
-        const int wt = tmp2.y;
-        const int it = tmp2.x;
+        int it, wt, zt, jt;
+        strata_mmq_tile_decode(tiles, STRATA_MMQ_SPREF, fastdiv(kbc, blocks_per_ne00), ntx, nchannels_y, nsamples_y, it, wt, zt, jt);
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
@@ -1333,16 +1416,8 @@ static __global__ void mul_mat_q(
         return;
     }
 
-    int tmp = fastdiv(kbc, blocks_per_ne00);
-    uint2 tmp2 = fast_div_modulo(tmp, ntx);
-    const int jt = tmp2.y;
-    tmp = tmp2.x;
-    tmp2 = fast_div_modulo(tmp, nchannels_y);
-    const int zt = tmp2.y;
-    tmp = tmp2.x;
-    tmp2 = fast_div_modulo(tmp, nsamples_y);
-    const int wt = tmp2.y;
-    const int it = tmp2.x;
+    int it, wt, zt, jt;
+    strata_mmq_tile_decode(tiles, STRATA_MMQ_SPREF, fastdiv(kbc, blocks_per_ne00), ntx, nchannels_y, nsamples_y, it, wt, zt, jt);
 
     // Defaults for regular matrix multiplication:
     int col_low    = 0;
@@ -1431,8 +1506,10 @@ static __global__ void mul_mat_q_stream_k_fixup(
     const int bidx0 = blockIdx.x;
 
     // kbc == k block continuous, current index in continuous ijk space.
-    int kbc0      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
-    int kbc0_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
+    STRATA_MMQ_TILES_SMEM
+    const strata_mmq_tiles tiles = strata_mmq_tiles_init<J>(STRATA_MMQ_SPREF, ids_dst, expert_bounds, nchannels_y, nsamples_y, ntx, nty);
+    int kbc0      = int64_t(blockIdx.x)    *(int64_t(tiles.total)*blocks_per_ne00.z) / gridDim.x;
+    int kbc0_stop = int64_t(blockIdx.x + 1)*(int64_t(tiles.total)*blocks_per_ne00.z) / gridDim.x;
 
     kbc0      -= fastmodulo(kbc0,      blocks_per_ne00) % blocks_per_iter;
     kbc0_stop -= fastmodulo(kbc0_stop, blocks_per_ne00) % blocks_per_iter;
@@ -1451,7 +1528,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     int bidx = bidx0 - 1;
     int kbc_stop = kbc0;
     while(true) {
-        int kbc = int64_t(bidx)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
+        int kbc = int64_t(bidx)*(int64_t(tiles.total)*blocks_per_ne00.z) / gridDim.x;
         kbc -= fastmodulo(kbc, blocks_per_ne00) % blocks_per_iter;
 
         if (kbc == kbc_stop) { // Did not have any data.
@@ -1482,16 +1559,8 @@ static __global__ void mul_mat_q_stream_k_fixup(
         return;
     }
 
-    int tmp = fastdiv(kbc0, blocks_per_ne00);
-    uint2 tmp2 = fast_div_modulo(tmp, ntx);
-    const int jt = tmp2.y;
-    tmp = tmp2.x;
-    tmp2 = fast_div_modulo(tmp, nchannels_y);
-    const int zt = tmp2.y;
-    tmp = tmp2.x;
-    tmp2 = fast_div_modulo(tmp, nsamples_y);
-    const int wt = tmp2.y;
-    const int it = tmp2.x;
+    int it, wt, zt, jt;
+    strata_mmq_tile_decode(tiles, STRATA_MMQ_SPREF, fastdiv(kbc0, blocks_per_ne00), ntx, nchannels_y, nsamples_y, it, wt, zt, jt);
 
     if (!ids_dst) {
         const int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst + it*I;
@@ -1623,11 +1692,25 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
+#ifdef STRATA_MMQ_COMPACT
+    // (a stream-k launch, grid != the tiles: mul_mat_q's blocks walk the live tiles only, strata_mmq_tiles)
+    // STRATA_MMQ_COMPACT=1: the tiling / stream-k choice as before; 2 (default): a K >= 2048 MoE product (gate/up) always
+    // stream-k over its live tiles; 3: every MoE product
+    static const int compact_mode = [] { const char * v = getenv("STRATA_MMQ_COMPACT"); return v ? atoi(v) : 2; }();
+    const bool compact = args.ids_dst != nullptr && args.nchannels_y <= 32 && args.nsamples_y == 1;
+    const bool force_sk = compact && (compact_mode == 3 || (compact_mode == 2 && args.ncols_x >= 2048));
+    const dim3 block_nums_stream_k(!force_sk && GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
+#else
     const dim3 block_nums_stream_k(GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
+#endif // STRATA_MMQ_COMPACT
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
+#ifdef STRATA_MMQ_COMPACT
+    const bool fixup_needed = (compact && (int) block_nums_stream_k.x != ntiles_dst) || ntiles_dst % block_nums_stream_k.x != 0;
+#else
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
+#endif // STRATA_MMQ_COMPACT
 
     ggml_cuda_pool & pool = ctx.pool(id);
     ggml_cuda_pool_alloc<float> tmp_fixup(pool);

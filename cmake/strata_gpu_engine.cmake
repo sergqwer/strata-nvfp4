@@ -518,6 +518,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)   # the Q4I expert product outside the engine (ncu-able)
+    add_executable(q4i_mmq_bench EXCLUDE_FROM_ALL bench/q4i_mmq_bench.cpp)
+    target_include_directories(q4i_mmq_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(q4i_mmq_bench PRIVATE strata_mmq strata_engine ${_strata_gpu_runtime_target})
+  endif()
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
@@ -540,6 +545,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # C++ runtime sit beside the exe (tools/hip/package_windows.py) and stay normal imports.
     target_link_libraries(strata PRIVATE delayimp)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
+  endif()
+  if(WIN32 AND MSVC AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    # cuBLAS on first use: cublasLt's load pulls nvcuda.dll in before Nsight Systems/Compute inject their tools DLL, and the
+    # late injection then crashes the engine (0xC0000005 in ntdll, even for --help).  Delay-loaded, profiling works again.
+    target_link_libraries(strata PRIVATE delayimp)
+    target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:cublas64_${CUDAToolkit_VERSION_MAJOR}.dll")
   endif()
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked

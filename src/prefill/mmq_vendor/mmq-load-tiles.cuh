@@ -1770,6 +1770,79 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+#if defined(STRATA_MMQ_XPREF) && (defined(TURING_MMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
+// Strata (STRATA_MMQ_XPREF): ggml_cuda_mmq_load_tiles_nvfp4 split in two - fetch() issues the next iteration's global
+// loads into registers before the current iteration's vec_dot, store() decodes them into the tile after it.  The same
+// values in the same places: bitwise the same sums, only the weight loads' latency hides behind the MMAs.
+template <ggml_type type, int J, bool fallback> struct strata_xpref_nvfp4 {
+    static constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    static constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    static constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback);
+    static constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    static constexpr int threads_per_row = MMQ_ITER_K / QK_NVFP4;
+    static constexpr int rows_per_warp   = warp_size / threads_per_row;
+    static constexpr int nr              = I / (rows_per_warp * nwarps);
+    static_assert(I % (rows_per_warp * nwarps) == 0, "whole row passes");
+    uint32_t qs[nr][QK_NVFP4 / 8];
+    uint32_t d[nr];
+    bool in[nr];
+    int irow[nr];   // the tile row (clamped like load_tiles_nvfp4's under fallback)
+
+    __device__ __forceinline__ void fetch(const char * __restrict__ x, const int kb0, const int i_max, const int stride) {
+        const int kbx = threadIdx.x % threads_per_row;
+        const int row_in_warp = threadIdx.x / threads_per_row;
+#pragma unroll
+        for (int r = 0; r < nr; ++r) {
+            int i = r * rows_per_warp * nwarps + threadIdx.y * rows_per_warp + row_in_warp;
+            if constexpr (fallback) {
+                i = min(i, i_max);
+            }
+            irow[r] = i;
+#ifdef STRATA_MMQ_XPTR
+            const int kb_row = kb0 % stride;
+            in[r] = kb_row + kbx < stride;
+            const block_nvfp4 * bxi = (const block_nvfp4 *) x + (kb0 - kb_row) + i * stride + (in[r] ? kb_row + kbx : 0);
+#else
+            in[r] = true;
+            const block_nvfp4 * bxi = (const block_nvfp4 *) x + kb0 + i * stride + kbx;
+#endif // STRATA_MMQ_XPTR
+            const uint32_t * __restrict__ src = reinterpret_cast<const uint32_t *>(bxi);
+            d[r] = src[0];
+#pragma unroll
+            for (int l = 0; l < QK_NVFP4 / 8; ++l) {
+                qs[r][l] = src[1 + l];
+            }
+        }
+    }
+    __device__ __forceinline__ void store(int * __restrict__ x_tile) const {
+        int   * x_qs = (int   *) x_tile;
+        float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+        const int kbx = threadIdx.x % threads_per_row;
+        const int kqs = 16 * kbx;
+        const int ksc = 4 * kbx;
+#pragma unroll
+        for (int r = 0; r < nr; ++r) {
+            const int i = irow[r];
+#pragma unroll
+            for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
+                int2 q0 = STRATA_NVFP4_TILE_VALS(qs[r][2 * sub + 0]);
+                int2 q1 = STRATA_NVFP4_TILE_VALS(qs[r][2 * sub + 1]);
+                if (!in[r]) {
+                    q0 = make_int2(0, 0);
+                    q1 = make_int2(0, 0);
+                }
+                x_qs[i*sram_stride + kqs + 4 * sub + 0] = q0.x;
+                x_qs[i*sram_stride + kqs + 4 * sub + 1] = q1.x;
+                x_qs[i*sram_stride + kqs + 4 * sub + 2] = q0.y;
+                x_qs[i*sram_stride + kqs + 4 * sub + 3] = q1.y;
+                const float dsc = STRATA_NVFP4_TILE_SCALE((uint8_t) (d[r] >> (8 * sub)));
+                x_df[i*sram_stride + ksc + sub] = in[r] ? dsc : 0.0f;
+            }
+        }
+    }
+};
+#endif // STRATA_MMQ_XPREF
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4_nvfp4(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
