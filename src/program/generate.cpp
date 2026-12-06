@@ -8530,6 +8530,10 @@ int main(int argc, char** argv) {
         }();
         // what must stay beside the experts for all of them to be resident: the reserve, the drafters, buffers, the graphs
         const uint64_t slots_beside = ((uint64_t) std::max(o.vram_reserve_mib, 0) << 20) + (1536ull << 20);
+        // the share is of what the engine may use: the free VRAM less --vram-reserve-mib (so a small card emulated
+        // with a large reserve gets the same cap as the real one)
+        const uint64_t slots_reserve = (uint64_t) std::max(o.vram_reserve_mib, 0) << 20;
+        const uint64_t slots_room0 = slots_free0 > slots_reserve ? slots_free0 - slots_reserve : 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
@@ -8546,12 +8550,12 @@ int main(int argc, char** argv) {
                     const uint64_t used = slots_free0 > now ? slots_free0 - now : 0;
                     const uint64_t per = used / (uint64_t) b;
                     if (now < slots_experts + slots_beside + per &&
-                        (double) (used + per) > slots_share * (double) slots_free0) {
+                        (double) (used + per) > slots_share * (double) slots_room0) {
                         std::fprintf(stderr, "strata generate: --batch %d: %d slots - the card cannot hold every expert (%.2f GiB) "
                                              "beside more, and the slots stop at %.0f%% of the %.2f GiB free before them "
                                              "(%.2f GiB each; STRATA_BATCH_VRAM_SHARE, STRATA_BATCH_AUTO=0 keeps %d)\n",
                                      o.batch, b, (double) slots_experts / 1073741824.0, 100.0 * slots_share,
-                                     (double) slots_free0 / 1073741824.0, (double) per / 1073741824.0, o.batch);
+                                     (double) slots_room0 / 1073741824.0, (double) per / 1073741824.0, o.batch);
                         fit = b;
                         break;
                     }
