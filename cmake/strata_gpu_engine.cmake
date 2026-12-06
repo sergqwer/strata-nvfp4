@@ -541,6 +541,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(strata PRIVATE delayimp)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
   endif()
+  if(WIN32 AND MSVC AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    # cuBLAS on first use: cublasLt's load pulls nvcuda.dll in before Nsight Systems/Compute inject their tools DLL, and the
+    # late injection then crashes the engine (0xC0000005 in ntdll, even for --help).  Delay-loaded, profiling works again.
+    target_link_libraries(strata PRIVATE delayimp)
+    target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:cublas64_${CUDAToolkit_VERSION_MAJOR}.dll")
+  endif()
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
