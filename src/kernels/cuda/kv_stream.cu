@@ -112,8 +112,8 @@ __device__ __forceinline__ unsigned long long kv_gtime() {
 // whole selection is resident and the call ends there - no lookups, stamps, sweep or copy.  The attention reads the
 // same slots either way; the stamps and reference bits it skips only steer which slot a later eviction takes.
 template <int RQ, bool PROF, bool FAST>   // RQ queries per round (4 or 8); 0 = the plain loop
-__global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+__device__ __forceinline__ void resolve_body(const KvStreamMap& m, const int32_t* __restrict__ ids,
+                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut, s_fresh;
     __shared__ int warp_sums[32];
     unsigned long long t0 = 0, t1 = 0, t2 = 0;
@@ -325,6 +325,40 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     copy_prof_end<PROF>(m);
 }
 
+template <int RQ, bool PROF, bool FAST>
+__global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+    resolve_body<RQ, PROF, FAST>(m, ids, steps, n_q, cap, page_size);
+}
+
+// batch windows: the slots' resolves in one launch, one block each (every slot has its own map), then their copies
+// (blockIdx.y the slot).  The same lookups, claims and copies as one kv_stream_resolve per slot.
+struct ResolveMulti {
+    KvStreamMap m[kKvResolveMax];
+    Runs r[kKvResolveMax];
+    const int32_t* ids[kKvResolveMax];
+    const int32_t* steps[kKvResolveMax];
+    int n_q[kKvResolveMax];
+};
+template <int RQ, bool FAST>
+__global__ void __launch_bounds__(RT) resolve_multi_kernel(const __grid_constant__ ResolveMulti p, int cap, int page_size) {
+    const int i = blockIdx.x;
+    resolve_body<RQ, false, FAST>(p.m[i], p.ids[i], p.steps[i], p.n_q[i], cap, page_size);
+}
+__global__ void copy_multi_kernel(const __grid_constant__ ResolveMulti p) {
+    const KvStreamMap& m = p.m[blockIdx.y];
+    const Runs& r = p.r[blockIdx.y];
+    const int need = m.ctl[2];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = m.miss_block[k], sl = m.miss_slot[k];
+        for (int a = 0; a < r.n; ++a) {
+            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+            for (int t = threadIdx.x; t < r.len[a] / 16; t += blockDim.x) dst[t] = src[t];
+        }
+    }
+}
+
 // r5 F5: a new sequence's map with blocks [0, w) resident in slots 0..w-1 (nothing is written yet, so every slot is
 // current: appends write a resident block's slot); the rest as reset_kernel leaves it
 __global__ void reset_resident_kernel(KvStreamMap m, int w) {
@@ -465,6 +499,48 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     if (prof) copy_kernel<true><<<96, 128, 0, st>>>(m, r);
     else copy_kernel<false><<<96, 128, 0, st>>>(m, r);
     check("copy");
+}
+
+bool kv_stream_resolve_multi_on() {
+    static const bool on = env_int("STRATA_KV_RESOLVE_MULTI", 1) != 0;
+    return on;
+}
+
+void kv_stream_resolve_multi(const KvResolveItem* it, int n, int fmt, int64_t cap, const QsaShapes& s, void* stream) {
+    if (n <= 0) return;
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (n == 1 || n > kKvResolveMax || resolve_prof_on() || !kv_stream_resolve_multi_on()) {
+        for (int i = 0; i < n; ++i)
+            kv_stream_resolve(it[i].map, it[i].slots, it[i].host, fmt, it[i].ids, it[i].steps, it[i].n_q, cap, s, stream);
+        return;
+    }
+    ResolveMulti p{};
+    int64_t mq = 0;
+    for (int i = 0; i < n; ++i) {
+        if (it[i].map.n_slots < RT) {
+            std::fprintf(stderr, "kv_stream: %lld slots is fewer than the resolve block (%d)\n", (long long) it[i].map.n_slots, RT);
+            std::exit(1);
+        }
+        p.m[i] = it[i].map;
+        p.r[i] = runs_of(it[i].slots, it[i].host, fmt, s);
+        p.ids[i] = it[i].ids;
+        p.steps[i] = it[i].steps;
+        p.n_q[i] = (int) it[i].n_q;
+        mq = std::max(mq, it[i].n_q);
+    }
+    strata::dispatch::note("kv stream: the batch slots' resolves in one launch (STRATA_KV_RESOLVE_MULTI)");
+    const bool fast = kv_stream_resident_fast();
+    const int cp = (int) cap, ps = (int) s.page_size;
+    const bool ilp = resolve_ilp_on();
+    const dim3 g((unsigned) n);
+#define STRATA_RM(RQ) (fast ? resolve_multi_kernel<RQ, true><<<g, RT, 0, st>>>(p, cp, ps) : resolve_multi_kernel<RQ, false><<<g, RT, 0, st>>>(p, cp, ps))
+    if (ilp && mq >= 3 && mq <= 4) STRATA_RM(4);
+    else if (ilp && mq >= 5) STRATA_RM(8);
+    else STRATA_RM(0);
+#undef STRATA_RM
+    check("resolve multi");
+    copy_multi_kernel<<<dim3(96, (unsigned) n), 128, 0, st>>>(p);
+    check("copy multi");
 }
 
 void kv_stream_test_evict(const KvStreamMap& m, const int32_t* blocks, int n, void* stream) {

@@ -2487,12 +2487,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     stamp(l, 11, grp);   // (STRATA_VERIFY_PROFILE: "scores+topk" = the scores here, "kv-resolve" = the top-k)
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows, max_blocks_, cap_,
                                    s, sel_ + (size_t) tb * cap_, cs);
-                    for (int t0 = tb; t0 < te;) {
-                        const QsaState& sx = slot_ss(t0).qsa_states[qi];
-                        int t1 = t0 + 1;
-                        while (t1 < te && &slot_ss(t1).qsa_states[qi] == &sx) ++t1;
-                        qsa_kv_resolve(sx, *g_, sel_ + (size_t) t0 * cap_, step_ + t0 * kStepCount, t1 - t0, cap_, cs);   // (mode 1 only)
-                        t0 = t1;
+                    {   // each slot's rows (consecutive), every streamed slot's resolve in one launch (mode 1 only)
+                        const QsaState* rs[kVerifyMaxT];
+                        const int32_t* ri[kVerifyMaxT];
+                        const int32_t* rp[kVerifyMaxT];
+                        int64_t rn[kVerifyMaxT];
+                        int nr = 0;
+                        for (int t0 = tb; t0 < te;) {
+                            const QsaState& sx = slot_ss(t0).qsa_states[qi];
+                            int t1 = t0 + 1;
+                            while (t1 < te && &slot_ss(t1).qsa_states[qi] == &sx) ++t1;
+                            rs[nr] = &sx;
+                            ri[nr] = sel_ + (size_t) t0 * cap_;
+                            rp[nr] = step_ + t0 * kStepCount;
+                            rn[nr] = t1 - t0;
+                            ++nr;
+                            t0 = t1;
+                        }
+                        qsa_kv_resolve_multi(rs, ri, rp, rn, nr, *g_, cap_, cs);
                     }
                     stamp(l, 12, grp);
                     qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
