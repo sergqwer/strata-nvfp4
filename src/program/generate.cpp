@@ -8418,7 +8418,10 @@ int main(int argc, char** argv) {
     auto batch_max_t = [&]() -> int {
         // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
         // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
-        if (batch_mtp && !piped_mtp) return (int) strata::kernels::kVerifyNarrowT;
+        // (this fork: a wide build's --batch-mtp windows take every row, the slots' drafts run per slot on 2 rows each;
+        // opt-in STRATA_BATCH_WIDE=1)
+        static const bool batch_wide = [] { const char* v = std::getenv("STRATA_BATCH_WIDE"); return v != nullptr && v[0] == '1'; }();
+        if (batch_mtp && !piped_mtp) return batch_wide ? (int) strata::kernels::kVerifyMaxT : (int) strata::kernels::kVerifyNarrowT;
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, (o.batch / o.batch_groups) * (1 + pm_drafts)) : 0;
@@ -18026,7 +18029,10 @@ int main(int argc, char** argv) {
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
             // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
-            const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
+            // this fork: a wide build (STRATA_WINDOW_MAX_T 16) lets the drafting slots fill all its rows, so 8 slots still
+            // draft (opt-in STRATA_BATCH_WIDE=1: at c=8 it lost 11%, the window cost grows with its rows).  The 8-row build is unchanged.
+            static const bool batch_wide = [] { const char* v = std::getenv("STRATA_BATCH_WIDE"); return v != nullptr && v[0] == '1'; }();
+            const int win_cap = batch_mtp && !batch_wide ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
