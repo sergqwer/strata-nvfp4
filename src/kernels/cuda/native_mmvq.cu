@@ -3578,8 +3578,19 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
         native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
 }
 
+static bool dense_tc_on();
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+    // Q4I (this fork, STRATA_Q4I_PAIR=0 off): the SUBW rows of both matrices in one launch, where each would take SUBW
+    if (ggml_type == 99) {
+        static const bool pair_on = [] { const char* v = std::getenv("STRATA_Q4I_PAIR"); return v == nullptr || v[0] != '0'; }();
+        if (!pair_on || dense_tc_on() || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream) return false;
+        int n1 = 0, n2 = 0;
+        const float* s1 = native_q4i_scale(w1, &n1);
+        const float* s2 = native_q4i_scale(w2, &n2);
+        if (s1 == nullptr || s2 == nullptr || (n1 != 1 && n1 != n_out) || (n2 != 1 && n2 != n_out)) return false;
+        return strata::kernels::iq_q4i_mmvq_subw_pair(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, stream);
+    }
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||

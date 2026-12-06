@@ -27,6 +27,9 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 /// A Q4I matrix's rows on sub-warps (n_in 512 / 1024 / 2048 / 4096, ncols 1..8) with its FP32 global (`scale`, 1 or n_out
 /// values; nullptr = none) applied as written: bitwise iq_mmvq + native_scale_rows.  false: not taken (shape, STRATA_Q4I_SUBW=0).
 bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale, void* stream);
+/// Two same-shape Q4I matrices on the same activations in one launch, each output iq_q4i_mmvq_subw's bit for bit.
+bool iq_q4i_mmvq_subw_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out, int ncols,
+                           const float* s1, int n1, const float* s2, int n2, void* stream);
 
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32; fp16 times `*scale` when given (device:
 /// an NVFP4 expert's s_down, read by the kernel itself so the source may be released right after it).
