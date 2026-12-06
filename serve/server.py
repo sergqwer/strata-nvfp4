@@ -3886,7 +3886,8 @@ def vision_in_engine(cfg: dict) -> bool:
         return False
     if os.environ.get("STRATA_VISION_IN_ENGINE", "").strip() == "0":
         return False
-    if cfg.get("backend") not in (None, "cuda") or sys.platform == "darwin" or len(gpu_list(cfg)) > 1 or parallel_slots(cfg):
+    # --batch slots too (this fork): the engine reads a picture between two batch windows and gives every slot its experts back
+    if cfg.get("backend") not in (None, "cuda") or sys.platform == "darwin" or len(gpu_list(cfg)) > 1:
         return False
     return True
 
