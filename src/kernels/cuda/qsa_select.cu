@@ -2474,9 +2474,19 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (nq <= 0) return;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > MQ || rows.n != nq) {
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > kWindowMaxT || rows.n != nq) {
         std::fprintf(stderr, "qsa_block_scores_rows: unsupported geometry\n");
         std::exit(1);
+    }
+    if (nq > MQ) {   // a wide window: MQ queries a launch (each query's scores are its own: the same bytes)
+        for (int64_t q0 = 0; q0 < nq; q0 += MQ) {
+            QsaScoreRows sub;
+            sub.n = (int) (nq - q0 < MQ ? nq - q0 : MQ);
+            for (int i = 0; i < sub.n; ++i) { sub.pooled[i] = rows.pooled[q0 + i]; sub.dead[i] = rows.dead[q0 + i]; }
+            qsa_block_scores_rows(sub, q_idx + q0 * s.idx_n_head * s.idx_dim, steps + q0 * kStepCount, sub.n, max_blocks, s,
+                                  scores + q0 * max_blocks, stream);
+        }
+        return;
     }
     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
     block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(nullptr, nullptr, q_idx, steps, (int) nq,

@@ -2626,12 +2626,12 @@ __global__ void __launch_bounds__(256) native_down_subw_kernel(const unsigned lo
 // SUBW for a dense Q4I matrix (q4i_mmvq): rows of K calls on LANES lanes, ncols == NC columns, and the matrix's FP32
 // global applied as the sums are written (scale_rows_kernel's y *= scale, the same one multiply).  Bitwise
 // mmvq_multi_kernel + scale_rows_kernel.
-template<int NC, int K, int LANES>
-__global__ void __launch_bounds__(256) q4i_mmvq_subw_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const block_q8_1* __restrict__ x,
+template<int NC, int K, int LANES, int TB = 256>
+__global__ void __launch_bounds__(TB) q4i_mmvq_subw_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const block_q8_1* __restrict__ x,
                                                             float* __restrict__ y, int n_in, int n_out, const float* __restrict__ scale,
                                                             int n_scale) {
     const int t = threadIdx.x % LANES;
-    const int row0 = blockIdx.x * (256 / LANES) + threadIdx.x / LANES;
+    const int row0 = blockIdx.x * (TB / LANES) + threadIdx.x / LANES;
     const bool valid = row0 < n_out;
     const int row = valid ? row0 : n_out - 1;   // (whole warps shuffle: a row past the end computes the last row, unwritten)
     const int xb = n_in / 32;
@@ -2646,12 +2646,51 @@ __global__ void __launch_bounds__(256) q4i_mmvq_subw_kernel(const uint8_t* __res
         if (valid && t == c) y[(size_t) c * n_out + row] = scale == nullptr ? v[c] : v[c] * sc;
 }
 
-template<int K, int LANES>
+// Two Q4I matrices of the same shape on the same activations in one launch (blockIdx.y picks the matrix): each output
+// is q4i_mmvq_subw_kernel's, bit for bit (the shared expert's gate and up)
+template<int NC, int K, int LANES, int TB = 256>
+__global__ void __launch_bounds__(TB) q4i_mmvq_subw_pair_kernel(const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, size_t row_bytes,
+                                                                 const block_q8_1* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                                                 int n_in, int n_out, const float* __restrict__ s1, int n_s1,
+                                                                 const float* __restrict__ s2, int n_s2) {
+    const bool second = blockIdx.y != 0;
+    const uint8_t* w = second ? w2 : w1;
+    float* y = second ? y2 : y1;
+    const float* scale = second ? s2 : s1;
+    const int n_scale = second ? n_s2 : n_s1;
+    const int t = threadIdx.x % LANES;
+    const int row0 = blockIdx.x * (TB / LANES) + threadIdx.x / LANES;
+    const bool valid = row0 < n_out;
+    const int row = valid ? row0 : n_out - 1;
+    const int xb = n_in / 32;
+    int off[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) off[c] = c * xb;
+    float v[NC];
+    row_dot_subw<99, NC, K, LANES>(w + (size_t) row * row_bytes, x, off, t, v);
+    const float sc = scale == nullptr ? 1.0f : scale[n_scale == 1 ? 0 : row];
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (valid && t == c) y[(size_t) c * n_out + row] = scale == nullptr ? v[c] : v[c] * sc;
+}
+
+template<int K, int LANES, int TB = 256>
+void q4i_subw_pair_launch(const uint8_t* w1, const uint8_t* w2, size_t rb, const block_q8_1* x, float* y1, float* y2, int n_in, int n_out,
+                          int ncols, const float* s1, int n1, const float* s2, int n2, cudaStream_t s) {
+    const dim3 grid((unsigned) ((n_out + TB / LANES - 1) / (TB / LANES)), 2);
+    switch (ncols) {
+#define STRATA_Q4IP(N) case N: q4i_mmvq_subw_pair_kernel<N, K, LANES, TB><<<grid, TB, 0, s>>>(w1, w2, rb, x, y1, y2, n_in, n_out, s1, n1, s2, n2); break;
+        STRATA_Q4IP(1) STRATA_Q4IP(2) STRATA_Q4IP(3) STRATA_Q4IP(4) STRATA_Q4IP(5) STRATA_Q4IP(6) STRATA_Q4IP(7) STRATA_Q4IP(8)
+#undef STRATA_Q4IP
+    }
+}
+
+template<int K, int LANES, int TB = 256>
 void q4i_subw_launch(const uint8_t* w, size_t rb, const block_q8_1* x, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale,
                      cudaStream_t s) {
-    const dim3 grid((unsigned) ((n_out + 256 / LANES - 1) / (256 / LANES)));
+    const dim3 grid((unsigned) ((n_out + TB / LANES - 1) / (TB / LANES)));
     switch (ncols) {
-#define STRATA_Q4IS(N) case N: q4i_mmvq_subw_kernel<N, K, LANES><<<grid, 256, 0, s>>>(w, rb, x, y, n_in, n_out, scale, n_scale); break;
+#define STRATA_Q4IS(N) case N: q4i_mmvq_subw_kernel<N, K, LANES, TB><<<grid, TB, 0, s>>>(w, rb, x, y, n_in, n_out, scale, n_scale); break;
         STRATA_Q4IS(1) STRATA_Q4IS(2) STRATA_Q4IS(3) STRATA_Q4IS(4) STRATA_Q4IS(5) STRATA_Q4IS(6) STRATA_Q4IS(7) STRATA_Q4IS(8)
 #undef STRATA_Q4IS
     }
@@ -5607,6 +5646,49 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     check("iq_mmvq");
 }
 
+// this fork: the dense SUBW launch shape.  0 = LANES a row, 256 threads (before); 1 = 64 threads a block; 2 = twice the lanes a
+// row; 3 = both.  Every variant computes each row with the same sums in the same order (SUBW folds lanes in the warp's order).
+int g_q4i_subw_var = -1;   // -1: STRATA_Q4I_SUBW_VAR
+void iq_q4i_set_subw_variant(int v) { g_q4i_subw_var = v; }
+static int q4i_subw_var(int n_in, int n_out, int ncols) {
+    if (g_q4i_subw_var >= 0) return g_q4i_subw_var;
+    static const int v = [] { const char* e = std::getenv("STRATA_Q4I_SUBW_VAR"); return e ? std::atoi(e) : -1; }();
+    if (v >= 0) return v;
+    // default: only the batch windows' 5..8 columns (graph-timed at 8, 14001 MHz: 2048 x 512 6.29 -> 4.17 us, 512 x 2048 3.72 -> 2.65
+    // with twice the lanes; 2048 x 8192 11.28 -> 10.59, 4096 x 2048 9.65 -> 8.87, 2048 x 4096 7.24 -> 6.91 with 64-thread blocks)
+    if (ncols < 5) return 0;
+    return (int64_t) n_in * n_out <= 4 * 1024 * 1024 ? 2 : 1;
+}
+#define STRATA_Q4I_VAR_LAUNCH(FN, KK, LL, ...)                                                                        \
+    switch (q4i_subw_var(n_in, n_out, ncols)) {                                                                                         \
+        case 1: FN<KK, LL, 64>(__VA_ARGS__); break;                                                                   \
+        case 2: FN<KK, (LL * 2 > 32 ? 32 : LL * 2), 256>(__VA_ARGS__); break;                                        \
+        case 3: FN<KK, (LL * 2 > 32 ? 32 : LL * 2), 64>(__VA_ARGS__); break;                                         \
+        default: FN<KK, LL, 256>(__VA_ARGS__); break;                                                                 \
+    }
+
+bool iq_q4i_mmvq_subw_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out, int ncols,
+                           const float* s1, int n1, const float* s2, int n2, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4I_SUBW"); return !(v && v[0] == '0'); }();
+    if (!on || g_old_kernels || ncols < 1 || ncols > 8 || n_out <= 0 || n_in % Fmt<99>::qk != 0) return false;
+    if (std::getenv("STRATA_Q4I_DENSE_SUBW") && std::getenv("STRATA_Q4I_DENSE_SUBW")[0] == '0') return false;
+    const size_t rb = iq_row_bytes(99, n_in);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto *A = (const uint8_t*) w1, *B = (const uint8_t*) w2;
+    switch ((n_in / Fmt<99>::qk) * Fmt<99>::ipb) {   // the same row layouts as iq_q4i_mmvq_subw
+        case 16: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 16, 8, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
+        case 32: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 32, 16, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
+        case 64: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 64, 16, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
+        case 128: STRATA_Q4I_VAR_LAUNCH(q4i_subw_pair_launch, 128, 32, A, B, rb, X, y1, y2, n_in, n_out, ncols, s1, n1, s2, n2, s) break;
+        default: return false;
+    }
+    check("iq_q4i_mmvq_subw_pair");
+    static bool said = false;
+    if (!said) { said = true; std::fprintf(stderr, "strata: Q4I gate/up pairs in one launch (STRATA_Q4I_PAIR=0: two)\n"); }
+    return true;
+}
+
 bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale, void* stream) {
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4I_SUBW"); return !(v && v[0] == '0'); }();
     if (!on || g_old_kernels || ncols < 1 || ncols > 8 || n_out <= 0) return false;
@@ -5618,10 +5700,10 @@ bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int
     const int K = (n_in / Fmt<99>::qk) * Fmt<99>::ipb;
     if (n_in % Fmt<99>::qk != 0) return false;
     switch (K) {
-        case 16: q4i_subw_launch<16, 8>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;    // n_in 512
-        case 32: q4i_subw_launch<32, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;   // 1024
-        case 64: q4i_subw_launch<64, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;   // 2048
-        case 128: q4i_subw_launch<128, 32>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;  // 4096
+        case 16: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 16, 8, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;    // n_in 512
+        case 32: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 32, 16, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;   // 1024
+        case 64: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 64, 16, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;   // 2048
+        case 128: STRATA_Q4I_VAR_LAUNCH(q4i_subw_launch, 128, 32, W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s) break;  // 4096
         default: return false;
     }
     check("iq_q4i_mmvq_subw");

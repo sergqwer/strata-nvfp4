@@ -14,6 +14,7 @@
 
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 
@@ -47,7 +48,7 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
 /// table, and its host copy when streamed) - one launch instead of the two rotations and a kv_append_q8_step per row,
 /// bitwise the same stores (the same device code per row).
 struct KvQ8PoolsRows {
-    static constexpr int kMax = 8;
+    static constexpr int kMax = kWindowMaxT;   // (8 in the 8-row build)
     struct Row {
         int8_t* k_q = nullptr;
         int8_t* v_q = nullptr;
