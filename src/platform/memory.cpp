@@ -10,6 +10,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <map>
+#include <mutex>
+#include <thread>
 #include <vector>
 #pragma comment(lib, "advapi32.lib")
 #else
@@ -246,6 +254,353 @@ PageFiles page_files() {
 bool read_ahead_enabled() { return false; }
 void advise_willneed(const void*, uint64_t) {}
 void advise_willneed(int, uint64_t, uint64_t) {}
+
+namespace {
+uint64_t env_u64(const char* name, uint64_t dflt, uint64_t lo, uint64_t hi) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == 0) return dflt;
+    const long long x = std::atoll(v);
+    return x < (long long) lo ? lo : (uint64_t) x > hi ? hi : (uint64_t) x;
+}
+}  // namespace
+
+bool read_unbuffered(const std::string& path, uint64_t file_off, void* dst, uint64_t bytes, uint64_t need,
+                     std::string& err, uint64_t chunk, int qd, int threads) {
+    constexpr uint64_t kAlign = 4096;
+    if (chunk == 0) chunk = env_u64("STRATA_LOAD_CHUNK_MIB", 8, 1, 64) << 20;
+    if (qd <= 0) qd = (int) env_u64("STRATA_LOAD_QD", 32, 1, 256);
+    if (threads <= 0) threads = (int) env_u64("STRATA_LOAD_THREADS", 8, 1, 64);
+    if (file_off % kAlign || bytes % kAlign || chunk % kAlign || (uintptr_t) dst % kAlign || need > bytes) {
+        err = "read_unbuffered: unaligned request";
+        return false;
+    }
+    const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::vector<wchar_t> w((size_t) (wide > 0 ? wide : 1), L'\0');
+    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), wide);
+    HANDLE h = CreateFileW(w.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = "cannot open " + path + " unbuffered (error " + std::to_string((unsigned long long) GetLastError()) + ")";
+        return false;
+    }
+    LARGE_INTEGER fsz{};
+    GetFileSizeEx(h, &fsz);
+    const uint64_t file_size = (uint64_t) fsz.QuadPart;
+    if (file_off + need > file_size) {
+        CloseHandle(h);
+        err = "read_unbuffered: " + path + " is shorter than the region";
+        return false;
+    }
+    HANDLE port = CreateIoCompletionPort(h, nullptr, 0, (DWORD) threads);
+    if (port == nullptr) {
+        err = "CreateIoCompletionPort failed (error " + std::to_string((unsigned long long) GetLastError()) + ")";
+        CloseHandle(h);
+        return false;
+    }
+    // pieces that start inside the file; one OVERLAPPED each (a few thousand at most)
+    const uint64_t span = std::min<uint64_t>(bytes, (file_size - file_off + kAlign - 1) / kAlign * kAlign);
+    const size_t n = (size_t) ((span + chunk - 1) / chunk);
+    std::vector<OVERLAPPED> ovs(n);
+    std::atomic<size_t> next{0};
+    std::atomic<int64_t> inflight{0};
+    std::atomic<bool> bad{false};
+    std::mutex err_mu;
+    auto fail = [&](const std::string& what) {
+        std::lock_guard<std::mutex> g(err_mu);
+        if (!bad.exchange(true)) err = what;
+    };
+    auto submit = [&]() {
+        if (bad.load()) return;
+        const size_t i = next.fetch_add(1);
+        if (i >= n) return;
+        inflight.fetch_add(1);
+        const uint64_t at = file_off + (uint64_t) i * chunk;
+        const uint64_t len = std::min<uint64_t>(chunk, span - (uint64_t) i * chunk);
+        OVERLAPPED& ov = ovs[i];
+        std::memset(&ov, 0, sizeof ov);
+        ov.Offset = (DWORD) at;
+        ov.OffsetHigh = (DWORD) (at >> 32);
+        if (!ReadFile(h, (uint8_t*) dst + (at - file_off), (DWORD) len, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) {
+            fail("unbuffered read at " + std::to_string((unsigned long long) at) + " failed (error " +
+                 std::to_string((unsigned long long) GetLastError()) + ")");
+            inflight.fetch_sub(1);   // no completion comes for it
+        }
+    };
+    // each thread issues its share, then reaps a completion and issues the next piece; a thread leaves once nothing
+    // is left to issue (or a read failed) and nothing is in flight - a thread that issued a read stays until it lands
+    auto worker = [&](int share) {
+        for (int k = 0; k < share; ++k) submit();
+        for (;;) {
+            if ((next.load() >= n || bad.load()) && inflight.load() == 0) break;
+            DWORD got = 0;
+            ULONG_PTR key = 0;
+            OVERLAPPED* ov = nullptr;
+            const BOOL ok = GetQueuedCompletionStatus(port, &got, &key, &ov, 20);
+            if (ov == nullptr) continue;   // timeout
+            const size_t i = (size_t) (ov - ovs.data());
+            const uint64_t at = (uint64_t) i * chunk;   // relative to file_off
+            const uint64_t want = need > at ? std::min<uint64_t>(chunk, need - at) : 0;
+            if ((!ok && GetLastError() != ERROR_HANDLE_EOF) || (uint64_t) got < want)
+                fail("short unbuffered read at " + std::to_string((unsigned long long) (file_off + at)) + ": " +
+                     std::to_string((unsigned long long) got) + " of " + std::to_string((unsigned long long) want) + " B");
+            inflight.fetch_sub(1);
+            submit();
+        }
+    };
+    std::vector<std::thread> pool;
+    const int share = (qd + threads - 1) / threads;
+    for (int t = 1; t < threads; ++t) pool.emplace_back(worker, share);
+    worker(share);
+    for (auto& t : pool) t.join();
+    CloseHandle(port);
+    CloseHandle(h);
+    return !bad.load();
+}
+
+namespace {
+// the blocks alloc_large_pages made: base -> its pieces (each its own allocation, freed one by one)
+std::mutex g_lp_mu;
+struct LpPiece { void* view; HANDLE section; };   // section nullptr: a 4 KiB tail (VirtualFree)
+std::map<void*, std::vector<LpPiece>> g_lp_blocks;
+
+using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+MapViewOfFile3Fn map_view3() {
+    static const MapViewOfFile3Fn f = [] {
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        return kb != nullptr ? (MapViewOfFile3Fn) (void*) GetProcAddress(kb, "MapViewOfFile3") : nullptr;
+    }();
+    return f;
+}
+VirtualAlloc2Fn virtual_alloc2() {
+    static const VirtualAlloc2Fn f = [] {
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        return kb != nullptr ? (VirtualAlloc2Fn) (void*) GetProcAddress(kb, "VirtualAlloc2") : nullptr;
+    }();
+    return f;
+}
+
+void enable_lock_memory_privilege() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        HANDLE tok = nullptr;   // the privilege must be ENABLED in the process token, as for the expert arena (pinned.cu)
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount = 1;
+            if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                (void) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+            }
+            CloseHandle(tok);
+        }
+    });
+}
+}  // namespace
+
+void* alloc_large_pages(uint64_t bytes, int deadline_ms, std::string& note, uint64_t piece, uint64_t* large_bytes) {
+    enable_lock_memory_privilege();
+    if (const char* w = std::getenv("STRATA_LARGEPAGE_WAIT_MS"); w != nullptr && *w) deadline_ms = std::atoi(w);
+    const SIZE_T lp = GetLargePageMinimum();
+    char buf[256];
+    if (lp == 0 || bytes == 0 || bytes % lp != 0) { note = "no large pages (no minimum, or a size that is not a multiple of it)"; return nullptr; }
+    if (const char* pm = std::getenv("STRATA_LARGEPAGE_PIECE_MIB"); pm != nullptr && *pm) piece = (uint64_t) std::atoll(pm) << 20;
+    piece = piece < lp ? lp : piece / lp * lp;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    VirtualAlloc2Fn va2 = virtual_alloc2();
+    MapViewOfFile3Fn mv3 = map_view3();
+    if (va2 == nullptr || mv3 == nullptr || bytes <= piece) {
+        void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+        if (p == nullptr) {
+            std::snprintf(buf, sizeof buf, "large pages refused (error %lu)", (unsigned long) GetLastError());
+            note = buf;
+            return nullptr;
+        }
+        std::snprintf(buf, sizeof buf, "large pages in %.2f s", secs());
+        note = buf;
+        if (large_bytes != nullptr) *large_bytes = bytes;
+        return p;
+    }
+    HANDLE self = GetCurrentProcess();
+    uint8_t* base = (uint8_t*) va2(self, nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
+    if (base == nullptr) {
+        std::snprintf(buf, sizeof buf, "large pages: no placeholder of %llu B (error %lu)", (unsigned long long) bytes, (unsigned long) GetLastError());
+        note = buf;
+        return nullptr;
+    }
+    // Each piece is a page-file section of large pages (SEC_LARGE_PAGES: its pages are taken when it is created) mapped
+    // into the placeholder: VirtualAlloc2 refuses MEM_LARGE_PAGES with MEM_REPLACE_PLACEHOLDER (error 87, measured).
+    std::vector<LpPiece> pieces;
+    uint64_t off = 0;
+    std::string why;
+    while (off < bytes) {
+        const uint64_t n = std::min<uint64_t>(piece, bytes - off);
+        // carve [off, off + n) out of the remaining placeholder (the last piece is the placeholder itself)
+        if (off + n < bytes && !VirtualFree(base + off, (SIZE_T) n, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            std::snprintf(buf, sizeof buf, "placeholder split failed (error %lu)", (unsigned long) GetLastError());
+            why = buf;
+            break;
+        }
+        HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
+                                        (DWORD) (n >> 32), (DWORD) n, nullptr);
+        void* p = sec != nullptr ? mv3(sec, self, base + off, 0, (SIZE_T) n, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)
+                                 : nullptr;
+        if (p == nullptr) {
+            std::snprintf(buf, sizeof buf, "refused at %.2f of %.2f GiB (error %lu)", (double) off / (1ull << 30),
+                          (double) bytes / (1ull << 30), (unsigned long) GetLastError());
+            why = buf;
+            if (sec != nullptr) CloseHandle(sec);
+            // the carved piece is still a placeholder: merged back below by releasing every region left
+            break;
+        }
+        pieces.push_back({p, sec});
+        off += n;
+        if (off < bytes && deadline_ms >= 0 && secs() * 1000.0 > (double) deadline_ms) {
+            std::snprintf(buf, sizeof buf, "only %.2f of %.2f GiB within %d ms (the OS is evicting the standby list into "
+                          "2 MiB runs; STRATA_LARGEPAGE_WAIT_MS)", (double) off / (1ull << 30), (double) bytes / (1ull << 30),
+                          deadline_ms);
+            why = buf;
+            break;
+        }
+    }
+    // partial: the rest of the range in 4 KiB pages (VirtualAlloc2 may replace a placeholder with ordinary pages); the
+    // caller locks that tail itself.  Nothing of the large pages already taken is wasted.
+    if (off < bytes && large_bytes != nullptr && off > 0) {
+        void* t = va2(self, base + off, (SIZE_T) (bytes - off), MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
+                      nullptr, 0);
+        if (t != nullptr) {
+            pieces.push_back({t, nullptr});
+            *large_bytes = off;
+            {
+                std::lock_guard<std::mutex> g(g_lp_mu);
+                g_lp_blocks[base] = std::move(pieces);
+            }
+            note = "large pages for " + std::to_string((unsigned long long) (off >> 20)) + " MiB, 4 KiB pages for the other " +
+                   std::to_string((unsigned long long) ((bytes - off) >> 20)) + " MiB (" + why + ")";
+            return base;
+        }
+    }
+    if (off < bytes) {   // give it all back: the pieces, then whatever placeholders are left
+        for (const auto& pc : pieces) { UnmapViewOfFile(pc.view); CloseHandle(pc.section); }
+        if (large_bytes != nullptr) *large_bytes = 0;
+        for (uint64_t o = off; o < bytes;) {
+            MEMORY_BASIC_INFORMATION mi{};
+            if (VirtualQuery(base + o, &mi, sizeof mi) == 0 || mi.RegionSize == 0) break;
+            VirtualFree(base + o, 0, MEM_RELEASE);
+            o += mi.RegionSize;
+        }
+        note = "large pages given up after " + std::to_string(secs()).substr(0, 4) + " s: " + why;
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> g(g_lp_mu);
+        g_lp_blocks[base] = std::move(pieces);
+    }
+    if (large_bytes != nullptr) *large_bytes = bytes;
+    std::snprintf(buf, sizeof buf, "large pages in %.2f s (%llu pieces of %llu MiB)", secs(),
+                  (unsigned long long) ((bytes + piece - 1) / piece), (unsigned long long) (piece >> 20));
+    note = buf;
+    return base;
+}
+
+void free_large_pages(void* p) {
+    if (p == nullptr) return;
+    std::vector<LpPiece> pieces;
+    {
+        std::lock_guard<std::mutex> g(g_lp_mu);
+        auto it = g_lp_blocks.find(p);
+        if (it != g_lp_blocks.end()) {
+            pieces = std::move(it->second);
+            g_lp_blocks.erase(it);
+        }
+    }
+    if (pieces.empty()) { VirtualFree(p, 0, MEM_RELEASE); return; }
+    for (const auto& pc : pieces) {
+        if (pc.section != nullptr) { UnmapViewOfFile(pc.view); CloseHandle(pc.section); }
+        else VirtualFree(pc.view, 0, MEM_RELEASE);
+    }
+}
+
+void* alloc_large_pages_single(uint64_t bytes, int deadline_ms, std::string& note) {
+    enable_lock_memory_privilege();
+    if (const char* w = std::getenv("STRATA_LARGEPAGE_WAIT_MS"); w != nullptr && *w) deadline_ms = std::atoi(w);
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false, abandoned = false;
+        void* p = nullptr;
+        DWORD err = 0;
+    };
+    auto st = std::make_shared<State>();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread([st, bytes] {
+        void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+        const DWORD e = p != nullptr ? 0 : GetLastError();
+        std::lock_guard<std::mutex> g(st->mu);
+        if (st->abandoned) {   // the caller took 4 KiB pages meanwhile: give the late block back
+            if (p != nullptr) VirtualFree(p, 0, MEM_RELEASE);
+            return;
+        }
+        st->p = p;
+        st->err = e;
+        st->done = true;
+        st->cv.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> lk(st->mu);
+    const bool in_time = deadline_ms < 0 ? (st->cv.wait(lk, [&] { return st->done; }), true)
+                                         : st->cv.wait_for(lk, std::chrono::milliseconds(deadline_ms), [&] { return st->done; });
+    char buf[200];
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!in_time) {
+        st->abandoned = true;
+        std::snprintf(buf, sizeof buf, "large pages not granted within %d ms (the OS is evicting the standby list into 2 MiB runs; "
+                      "the late block is given back; STRATA_LARGEPAGE_WAIT_MS)", deadline_ms);
+        note = buf;
+        return nullptr;
+    }
+    if (st->p == nullptr) std::snprintf(buf, sizeof buf, "large pages refused (VirtualAlloc error %lu)", (unsigned long) st->err);
+    else std::snprintf(buf, sizeof buf, "allocated in %.2f s", secs);
+    note = buf;
+    return st->p;
+}
+
+bool large_pages_ready(uint64_t bytes, int deadline_ms, std::string& note) {
+    void* p = alloc_large_pages(bytes, deadline_ms, note);
+    if (p == nullptr) return false;
+    free_large_pages(p);
+    return true;
+}
+
+void* alloc_resident(uint64_t& bytes, uint64_t& large_bytes, std::string& note) {
+    large_bytes = 0;
+    // 4 KiB pages + the caller's VirtualLock by default: large pages loaded no faster (4 KiB 2.5-3.9 s + lock 0.2-0.4 s, large
+    // 2.3-2.8 s + 0.3 s of allocation, the drive shared with other work) and on a desktop whose RAM is a full standby list the OS
+    // first evicts it into 2 MiB runs (19 GiB in one VirtualAlloc: 9.3 s; 13 GiB within the 1.5 s deadline).  STRATA_RESIDENT_LARGEPAGES=1
+    // asks for them (with the deadline: the rest in 4 KiB pages).
+    const char* want_lp = std::getenv("STRATA_RESIDENT_LARGEPAGES");
+    if (want_lp == nullptr || want_lp[0] != '1') {
+        note = "4 KiB pages";
+    } else if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr) {
+        const SIZE_T lp = GetLargePageMinimum();
+        if (lp > 0) {
+            const uint64_t lb = (bytes + lp - 1) / lp * lp;
+            if (void* p = alloc_large_pages(lb, 1500, note, 256ull << 20, &large_bytes)) {
+                bytes = lb;
+                return p;
+            }
+            note += "; 4 KiB pages";
+        }
+    } else {
+        note = "4 KiB pages (STRATA_NO_LARGEPAGES)";
+    }
+    bytes = (bytes + 4095) / 4096 * 4096;
+    void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (p == nullptr) note += "; VirtualAlloc failed (error " + std::to_string((unsigned long long) GetLastError()) + ")";
+    else if (note.empty()) note = "4 KiB pages";
+    return p;
+}
+
+void free_resident(void* p) { free_large_pages(p); }   // (a 4 KiB block is not in the table: one VirtualFree)
 #else
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
@@ -285,6 +640,31 @@ uint64_t total_physical_memory() {
 }
 
 PageFiles page_files() { return {}; }   // Windows' commit limit only
+
+bool read_unbuffered(const std::string&, uint64_t, void*, uint64_t, uint64_t, std::string& err, uint64_t, int, int) {
+    err = "read_unbuffered is Windows-only";
+    return false;
+}
+void* alloc_resident(uint64_t& bytes, uint64_t& large_bytes, std::string& note) {
+    large_bytes = 0;
+    note = "alloc_resident is Windows-only";
+    (void) bytes;
+    return nullptr;
+}
+void free_resident(void*) {}
+void* alloc_large_pages(uint64_t, int, std::string& note, uint64_t, uint64_t*) {
+    note = "large pages: Windows-only here";
+    return nullptr;
+}
+void free_large_pages(void*) {}
+void* alloc_large_pages_single(uint64_t, int, std::string& note) {
+    note = "large pages: Windows-only here";
+    return nullptr;
+}
+bool large_pages_ready(uint64_t, int, std::string& note) {
+    note = "large pages: Windows-only here";
+    return false;
+}
 
 namespace {
 constexpr uint64_t kAdviseStep = 128ull << 10;
