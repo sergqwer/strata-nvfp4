@@ -3111,7 +3111,7 @@ __global__ void __launch_bounds__(NT) block_topk_sample_kernel(const float* __re
         }
     }
     __syncthreads();
-    const int n = s_cnt;
+    int n = s_cnt;
     if (n > TS_CAP || s_cells < width) {   // the bound was too low or too high: the wide kernel takes this query
         if (t == 0) g_tk_fail[qi] = 1;
         return;
@@ -3135,6 +3135,28 @@ __global__ void __launch_bounds__(NT) block_topk_sample_kernel(const float* __re
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);
+    // 3b. only the blocks at or above thr can emit cells: when at most HW * 128 of them, they alone are sorted (the
+    // histogram's memory holds them while they move to the front)
+    {
+        if (t == 0) s_cnt = 0;   // (s_res is still being read: ts_digit returns it after its last barrier)
+        __syncthreads();
+        int* buf = &hist[0][0];
+        constexpr int MCAP = HW * 128;
+        for (int i = t; i < n; i += NT) {
+            const uint32_t k = s_key[i];
+            if (k >= thr) {
+                const int pos = atomicAdd(&s_cnt, 1);
+                if (pos < MCAP) { buf[2 * pos] = s_idx[i]; buf[2 * pos + 1] = (int) k; }
+            }
+        }
+        __syncthreads();
+        const int m = s_cnt;
+        if (m <= MCAP) {
+            for (int i = t; i < m; i += NT) { s_idx[i] = buf[2 * i]; s_key[i] = (uint32_t) buf[2 * i + 1]; }
+            n = m;
+        }
+        __syncthreads();
+    }
     // 4. the candidates in block order (bitonic sort; padding sorts last)
     int n2 = 1;
     while (n2 < n) n2 <<= 1;
