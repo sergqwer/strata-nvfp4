@@ -914,6 +914,7 @@ constexpr int TK_PER_MAX = 66;
 constexpr int TK_PER_MAX = TK_PER;
 #endif
 
+template <int NT = TK_T>
 __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int x = v;
@@ -925,7 +926,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     if (lane == 31) s_warp[warp] = x;
     __syncthreads();
     if (warp == 0) {
-        int w = s_warp[lane];
+        int w = lane < NT / 32 ? s_warp[lane] : 0;
         int z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -942,11 +943,11 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     return r;
 }
 
-template <int PER>
-__global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
+template <int PER, int NT = TK_T>
+__global__ void __launch_bounds__(NT) block_topk_reg_kernel(const float* __restrict__ scores,
                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
                                                               int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ int hist[TK_T / 32][256];
+    __shared__ int hist[NT / 32][256];
     __shared__ int s_warp[33];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
@@ -955,12 +956,12 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (n_kv <= width) {
-        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        for (int64_t j = t; j < n_kv; j += NT) out[j] = (int32_t) j;
         return;
     }
     const float* sc = scores + qi * max_blocks;
     const int64_t nb = n_bid + 1;
-    const int64_t per = (nb + TK_T - 1) / TK_T;       // <= PER (the caller checks)
+    const int64_t per = (nb + NT - 1) / NT;       // <= PER (the caller checks)
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
     uint32_t key[PER];
 #pragma unroll
@@ -983,7 +984,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         __syncthreads();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int s = 0;
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) s += hist[w2][t];
+            for (int w2 = 0; w2 < NT / 32; ++w2) s += hist[w2][t];
             hist[0][t] = s;
         }
         __syncthreads();
@@ -1029,12 +1030,12 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         else if (key[j] == thr) eq += w;
     }
     int tot;
-    const int eq_before = block_excl_scan(eq, s_warp, tot);
+    const int eq_before = block_excl_scan<NT>(eq, s_warp, tot);
     int64_t my_eq = eq_budget - eq_before;
     if (my_eq < 0) my_eq = 0;
     if (my_eq > eq) my_eq = eq;
     const int sel = gt + (int) my_eq;
-    int64_t wpos = block_excl_scan(sel, s_warp, tot);
+    int64_t wpos = block_excl_scan<NT>(sel, s_warp, tot);
     int64_t eq_left = my_eq;
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
@@ -1060,13 +1061,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
 // reach > fit, i.e. the deep contexts where the ref radix was the only option on AMD).
 constexpr int TS_MAXQ = 4096;
 __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query is block_topk_wide_kernel<true>'s
-template <bool ONLY_FAILED = false>
-__global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
+template <bool ONLY_FAILED = false, int NT = TK_T>
+__global__ void __launch_bounds__(NT) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                int64_t cap, int32_t* __restrict__ ids) {
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
-    __shared__ int hist[TK_T / 32][256];
-    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
+    __shared__ int hist[NT / 32][256];
+    __shared__ int s_gt[NT / 32], s_eq[NT / 32];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
@@ -1074,12 +1075,12 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (n_kv <= width) {
-        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        for (int64_t j = t; j < n_kv; j += NT) out[j] = (int32_t) j;
         return;
     }
     const float* sc = scores + qi * max_blocks;
     const int64_t nb = n_bid + 1;
-    const int64_t per = (nb + TK_T - 1) / TK_T;       // rows of 32 blocks per warp
+    const int64_t per = (nb + NT - 1) / NT;       // rows of 32 blocks per warp
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
     uint32_t prefix = 0;
     int above = 0;
@@ -1087,16 +1088,28 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         __syncwarp();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int64_t b = t; b < nb; b += TK_T) {
-            const int w = weight(b);
-            if (w == 0) continue;
-            const uint32_t k = order_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+        constexpr int UNR = 8;   // independent loads in flight a thread
+        for (int64_t b0 = 0; b0 < nb; b0 += (int64_t) UNR * NT) {
+            float v[UNR];
+#pragma unroll
+            for (int u = 0; u < UNR; ++u) {
+                const int64_t b = b0 + (int64_t) u * NT + t;
+                v[u] = b < nb ? sc[b] : 0.0f;
+            }
+#pragma unroll
+            for (int u = 0; u < UNR; ++u) {
+                const int64_t b = b0 + (int64_t) u * NT + t;
+                if (b >= nb) continue;
+                const int w = weight(b);
+                if (w == 0) continue;
+                const uint32_t k = order_key(v[u]);
+                if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+            }
         }
         __syncthreads();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int sum = 0;
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) sum += hist[w2][t];
+            for (int w2 = 0; w2 < NT / 32; ++w2) sum += hist[w2][t];
             hist[0][t] = sum;
         }
         __syncthreads();
@@ -1134,7 +1147,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     __syncthreads();
     if (t == 0) {                                     // per warp: the selected cells and the tied cells before it
         int eb = 0, sb = 0;
-        for (int w2 = 0; w2 < TK_T / 32; ++w2) {
+        for (int w2 = 0; w2 < NT / 32; ++w2) {
             const int g2 = s_gt[w2], e2 = s_eq[w2];
             const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
             s_gt[w2] = sb;
@@ -2974,7 +2987,8 @@ bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq,
 // block_topk_wide_kernel<true> runs it.  STRATA_TOPK_SAMPLE=0 keeps the wide kernel alone.
 constexpr int TS_STRIDE = 32, TS_CAP = 4096;
 
-__device__ __forceinline__ int ts_block_scan(int v, int* s_w) {   // exclusive scan over the CTA's TK_T threads
+template <int NT = TK_T>
+__device__ __forceinline__ int ts_block_scan(int v, int* s_w) {   // exclusive scan over the CTA's NT threads
     const int t = threadIdx.x, lane = t & 31, w = t >> 5;
     int x = v;
 #pragma unroll
@@ -2982,10 +2996,10 @@ __device__ __forceinline__ int ts_block_scan(int v, int* s_w) {   // exclusive s
     if (lane == 31) s_w[w] = x;
     __syncthreads();
     if (w == 0) {
-        int y = lane < TK_T / 32 ? s_w[lane] : 0;
+        int y = lane < NT / 32 ? s_w[lane] : 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) { const int z = __shfl_up_sync(0xffffffffu, y, o); if (lane >= o) y += z; }
-        if (lane < TK_T / 32) s_w[lane] = y;   // inclusive warp totals
+        if (lane < NT / 32) s_w[lane] = y;   // inclusive warp totals
     }
     __syncthreads();
     const int base = w > 0 ? s_w[w - 1] : 0;
@@ -2994,14 +3008,44 @@ __device__ __forceinline__ int ts_block_scan(int v, int* s_w) {   // exclusive s
     return r;
 }
 
-__global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __restrict__ scores,
+// block_topk_sample_kernel's radix step, the same digit as its serial walk (from 255 down: the first bin where
+// start + the counts from the top reach `need`; bin 0 when none of 255..1 does): the warps' histograms folded, the 256
+// bins prefix-summed from the top by threads 0..255.  Returns the digit; `cum` = start + the counts above it.
+template <int HW>   // HW histogram copies
+__device__ __forceinline__ int ts_digit(int (*hw)[256], int* s_w8, int* s_res, const int start, const int need, int& cum) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    __syncthreads();
+    int v = 0, x = 0;
+    if (t < 256) {
+        for (int w2 = 0; w2 < HW; ++w2) v += hw[w2][255 - t];
+        x = v;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31) s_w8[w] = x;
+    }
+    __syncthreads();
+    if (t < 256) {
+        int inc = x;
+        for (int w2 = 0; w2 < w; ++w2) inc += s_w8[w2];
+        const int before = start + inc - v;
+        if (before < need && (start + inc >= need || t == 255)) { s_res[0] = 255 - t; s_res[1] = before; }
+    }
+    __syncthreads();
+    cum = s_res[1];
+    return s_res[0];
+}
+
+template <int NT = TK_T>
+__global__ void __launch_bounds__(NT) block_topk_sample_kernel(const float* __restrict__ scores,
                                                                  const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                  int64_t cap, int32_t* __restrict__ ids) {
     __shared__ uint32_t s_key[TS_CAP];
     __shared__ int32_t s_idx[TS_CAP];
-    __shared__ int hist[256];
-    __shared__ int s_w[TK_T / 32];
-    __shared__ int s_cnt, s_cells, s_digit, s_above;
+    constexpr int HW = NT / 32 < 8 ? NT / 32 : 8;   // histogram copies (warp % HW): 48 KB of static shared memory
+    __shared__ int hist[HW][256];
+    __shared__ int s_w[NT / 32];
+    __shared__ int s_w8[8], s_res[2];
+    __shared__ int s_cnt, s_cells;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
@@ -3009,7 +3053,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     const int t = threadIdx.x;
     if (n_kv <= width) {
         if (t == 0) g_tk_fail[qi] = 0;
-        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        for (int64_t j = t; j < n_kv; j += NT) out[j] = (int32_t) j;
         return;
     }
     const float* sc = scores + qi * max_blocks;
@@ -3018,48 +3062,52 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     const int ns = (int) ((nb + TS_STRIDE - 1) / TS_STRIDE);
     if (ns > TS_CAP) { if (t == 0) g_tk_fail[qi] = 1; return; }
     // 1. the bound: the KS-th largest of every 32nd block's key (a block without cells counts as the smallest key)
-    for (int i = t; i < ns; i += TK_T) {
+    for (int i = t; i < ns; i += NT) {
         const int64_t b = (int64_t) i * TS_STRIDE;
         s_key[i] = weight(b) ? order_key(sc[b]) : 0u;
     }
     const int ks_want = (int) (2 * ((width + R * TS_STRIDE - 1) / (R * TS_STRIDE)) + 16);
     int need = ks_want < ns ? ks_want : ns;
+    const int lane = t & 31, warp = t >> 5;
     uint32_t prefix = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = t; i < 256; i += TK_T) hist[i] = 0;
+        for (int i = t; i < HW * 256; i += NT) hist[i / 256][i % 256] = 0;
         __syncthreads();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int i = t; i < ns; i += TK_T) {
+        for (int i = t; i < ns; i += NT) {
             const uint32_t k = s_key[i];
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], 1);
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp % HW][(k >> shift) & 255], 1);
         }
-        __syncthreads();
-        if (t == 0) {
-            int cum = 0, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[d] >= need) break;
-                cum += hist[d];
-            }
-            s_digit = d;
-            s_above = need - cum;
-        }
-        __syncthreads();
-        prefix |= (uint32_t) s_digit << shift;
-        need = s_above;
-        __syncthreads();
+        int cum = 0;
+        const int d = ts_digit<HW>(hist, s_w8, s_res, 0, need, cum);
+        prefix |= (uint32_t) d << shift;
+        need = need - cum;
     }
     const uint32_t lb = prefix;
     // 2. one read of every block: the candidates (key >= LB) and their cells
     if (t == 0) { s_cnt = 0; s_cells = 0; }
     __syncthreads();
-    for (int64_t b = t; b < nb; b += TK_T) {
-        const int w = weight(b);
-        if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
-        if (k >= lb) {
-            const int pos = atomicAdd(&s_cnt, 1);
-            if (pos < TS_CAP) { s_key[pos] = k; s_idx[pos] = (int32_t) b; }
-            atomicAdd(&s_cells, w);
+    // UNR independent loads in flight a thread (one at a time left the read latency-bound: ~1/5 of the bandwidth)
+    constexpr int UNR = 8;
+    for (int64_t b0 = 0; b0 < nb; b0 += (int64_t) UNR * NT) {
+        float v[UNR];
+#pragma unroll
+        for (int u = 0; u < UNR; ++u) {
+            const int64_t b = b0 + (int64_t) u * NT + t;
+            v[u] = b < nb ? sc[b] : 0.0f;
+        }
+#pragma unroll
+        for (int u = 0; u < UNR; ++u) {
+            const int64_t b = b0 + (int64_t) u * NT + t;
+            if (b >= nb) continue;
+            const int w = weight(b);
+            if (w == 0) continue;
+            const uint32_t k = order_key(v[u]);
+            if (k >= lb) {
+                const int pos = atomicAdd(&s_cnt, 1);
+                if (pos < TS_CAP) { s_key[pos] = k; s_idx[pos] = (int32_t) b; }
+                atomicAdd(&s_cells, w);
+            }
         }
     }
     __syncthreads();
@@ -3073,38 +3121,28 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     prefix = 0;
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = t; i < 256; i += TK_T) hist[i] = 0;
+        for (int i = t; i < HW * 256; i += NT) hist[i / 256][i % 256] = 0;
         __syncthreads();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int i = t; i < n; i += TK_T) {
+        for (int i = t; i < n; i += NT) {
             const uint32_t k = s_key[i];
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], weight(s_idx[i]));
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp % HW][(k >> shift) & 255], weight(s_idx[i]));
         }
-        __syncthreads();
-        if (t == 0) {
-            int cum = above, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[d] >= width) break;
-                cum += hist[d];
-            }
-            s_digit = d;
-            s_above = cum;
-        }
-        __syncthreads();
-        prefix |= (uint32_t) s_digit << shift;
-        above = s_above;
-        __syncthreads();
+        int cum = 0;
+        const int d = ts_digit<HW>(hist, s_w8, s_res, above, (int) width, cum);
+        prefix |= (uint32_t) d << shift;
+        above = cum;
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);
     // 4. the candidates in block order (bitonic sort; padding sorts last)
     int n2 = 1;
     while (n2 < n) n2 <<= 1;
-    for (int i = n + t; i < n2; i += TK_T) { s_idx[i] = 0x7fffffff; s_key[i] = 0u; }
+    for (int i = n + t; i < n2; i += NT) { s_idx[i] = 0x7fffffff; s_key[i] = 0u; }
     __syncthreads();
     for (int kk = 2; kk <= n2; kk <<= 1) {
         for (int j = kk >> 1; j > 0; j >>= 1) {
-            for (int i = t; i < n2; i += TK_T) {
+            for (int i = t; i < n2; i += NT) {
                 const int p = i ^ j;
                 if (p > i) {
                     const bool up = (i & kk) == 0;
@@ -3119,7 +3157,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
         }
     }
     // 5. the emit: cells above thr, and the first eq_budget cells at thr, in block order
-    constexpr int PER = TS_CAP / TK_T;              // candidates per thread, consecutive
+    constexpr int PER = TS_CAP / NT;              // candidates per thread, consecutive
     int eqc[PER], gtc[PER];
     int my_eq = 0;
 #pragma unroll
@@ -3131,7 +3169,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
         eqc[r] = (i < n && k == thr) ? w : 0;
         my_eq += eqc[r];
     }
-    int eq_before = ts_block_scan(my_eq, s_w);
+    int eq_before = ts_block_scan<NT>(my_eq, s_w);
     int sel[PER], my_sel = 0;
 #pragma unroll
     for (int r = 0; r < PER; ++r) {
@@ -3141,7 +3179,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
         my_sel += sel[r];
         eq_before += eqc[r];
     }
-    int pos = ts_block_scan(my_sel, s_w);
+    int pos = ts_block_scan<NT>(my_sel, s_w);
 #pragma unroll
     for (int r = 0; r < PER; ++r) {
         const int i = t * PER + r;
@@ -3249,17 +3287,43 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     }();
     if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
 #if !defined(__HIPCC__)
+        // STRATA_TOPK_NT=512 (default) | 256 | 1024: the memory-reading kernels with fewer threads a query than TK_T (several
+        // CTAs an SM: a 256-query call is one wave instead of 1.5); the same ids (selection and emit order do not depend on it).
+        // 512K prompt: 13968 -> 14270 tok/s (256: 13606)
+        static const int nt = [] { const char* v = std::getenv("STRATA_TOPK_NT"); const int n = v ? std::atoi(v) : 512; return n == 256 || n == 1024 ? n : 512; }();
+        const cudaStream_t st = (cudaStream_t) stream;
         if (counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on()) {   // one read of the scores (below ~115K cells the wide kernel is as fast)
-            block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-            block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            if (nt == 512) {
+                block_topk_sample_kernel<512><<<(unsigned) nq, 512, 0, st>>>(scores, steps, max_blocks, cap, ids);
+                block_topk_wide_kernel<true, 512><<<(unsigned) nq, 512, 0, st>>>(scores, steps, max_blocks, cap, ids);
+            } else if (nt == 256) {
+                block_topk_sample_kernel<256><<<(unsigned) nq, 256, 0, st>>>(scores, steps, max_blocks, cap, ids);
+                block_topk_wide_kernel<true, 256><<<(unsigned) nq, 256, 0, st>>>(scores, steps, max_blocks, cap, ids);
+            } else {
+                block_topk_sample_kernel<TK_T><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids);
+                block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids);
+            }
         } else
 #endif
-        block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    } else
-    if (reach <= (int64_t) TK_T * TK_PER)
+        {
+            static const int ntw = [] { const char* v = std::getenv("STRATA_TOPK_NT"); const int n = v ? std::atoi(v) : 512; return n == 256 || n == 1024 ? n : 512; }();
+            if (ntw == 512) block_topk_wide_kernel<false, 512><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            else if (ntw == 256) block_topk_wide_kernel<false, 256><<<(unsigned) nq, 256, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            else block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        }
+    } else {
+    // STRATA_TOPK_REG_NT=512 (default; 1024 = TK_T): the register kernel at 512 threads (33 keys a thread to 16,896 blocks,
+    // else 66; two CTAs an SM, a 256-query call in one wave); the same ids
+    static const int reg_nt = [] { const char* v = std::getenv("STRATA_TOPK_REG_NT"); return v && std::atoi(v) == 1024 ? 1024 : 512; }();
+    if (reg_nt == 512 && reach <= (int64_t) 512 * TK_PER)
+        block_topk_reg_kernel<TK_PER, 512><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    else if (reg_nt == 512 && reach <= (int64_t) 512 * 2 * TK_PER)
+        block_topk_reg_kernel<2 * TK_PER, 512><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    else if (reach <= (int64_t) TK_T * TK_PER)
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     else
         block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
