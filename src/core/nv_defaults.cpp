@@ -132,6 +132,14 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
                     {"STRATA_SELECT_LONG", "1"},
                     {"STRATA_SCORES_DX", "1"},
                     {"STRATA_SELECT_LONG_AT", "24576"},
+                    // round 2: the prompt path's top-k bounded by the call's active blocks on this card too, and past ~115K
+                    // cells the sampled bound + one read of the scores (block_topk_sample_kernel; the same ids): 512K prompt,
+                    // FP16 K/V, top-k 4293 -> 3040 ms, prompt 12066 -> 12598 tok/s, greedy answer identical
+                    {"STRATA_TOPK_ACTIVE_ANY", "1"},
+                    {"STRATA_TOPK_SAMPLE", "1"},
+                    // round 2: the next streamed QSA layer's K/V prefix staged on its own stream (the Flash-Next table's
+                    // pf-host switch): --kv int8 512K prompt 13072 -> 13616 tok/s ("kv stage" 1532 -> 0 ms), 64K unchanged
+                    {"STRATA_KV_PREFETCH", "1"},
                 };
                 return t;
             }

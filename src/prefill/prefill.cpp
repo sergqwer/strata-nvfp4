@@ -4047,12 +4047,12 @@ namespace {
 // are folded at every MoE layer's host sync, after which all of them have completed.
 enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
                kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut, kPfHcWrite,
-               kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfQsaIdxG, kPfQsaPrep,
+               kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfQsaIdxG, kPfQsaPrep, kPfQsaTopk, kPfSwiglu,
                kPfCount };
 const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
                                         "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
                                         "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
-                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep"};
+                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep", "qsa: topk", "moe: swiglu+q8"};
 struct PfTimer {
     bool on = std::getenv("STRATA_PREFILL_TIMING") != nullptr;
     std::vector<cudaEvent_t> ev;
@@ -5624,8 +5624,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                              m.cs, active)))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
+                        if (!idx_graph) pt.mark(kPfQsaTopk, cs);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
+                        if (!idx_graph) pt.mark(kPfQsaSel, cs);
 #if !defined(STRATA_GPU_METAL)
                         if (i8_call && strata::kernels::qsa_i8_check_on() &&
                             !qsa_i8_check_call(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks,
@@ -5692,9 +5694,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(ids.data(), m.sel_ids, ids.size() * 4, cudaMemcpyDeviceToHost, m.cs);
                         cudaStreamSynchronize(m.cs);
                         double sum_w = 0, sum_u = 0;
-                        for (int64_t t0 = 0; t0 + 16 <= T; t0 += 16) {
+                        const int64_t TT = std::max(1, std::atoi(std::getenv("STRATA_SEL_OVERLAP")));   // =N: N-query tiles (1: 16)
+                        const int64_t TW = TT == 1 ? 16 : TT;
+                        for (int64_t t0 = 0; t0 + TW <= T; t0 += TW) {
                             std::vector<int32_t> u;
-                            for (int64_t t = t0; t < t0 + 16; ++t) {
+                            for (int64_t t = t0; t < t0 + TW; ++t) {
                                 const int64_t w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
                                 sum_w += (double) w;
                                 u.insert(u.end(), ids.begin() + t * m.cap, ids.begin() + t * m.cap + w);
@@ -5702,7 +5706,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::sort(u.begin(), u.end());
                             sum_u += (double) (std::unique(u.begin(), u.end()) - u.begin());
                         }
-                        std::fprintf(stderr, "strata prefill: selection overlap at %lld: 16-query tiles read %.1f%% of the "
+                        std::fprintf(stderr, "strata prefill: selection overlap at %lld: N-query tiles read %.1f%% of the "
                                              "cells one query at a time does\n", (long long) p0, sum_w > 0 ? 100.0 * sum_u / sum_w : 0.0);
                     }
                     // STRATA_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
@@ -7454,6 +7458,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         gu.w_ptrs = in_place ? gu_at + eo : nullptr;
                                         if (tok_rows_l) { gu.y_rows = m.src_dev; gu.y_count = T; }
                                         m.mmq_ctx->run(gu, m.cs);
+                                        pt.mark(kPfSwiglu, cs);
                                         if (sq_g)
                                             mmq::swiglu_quant(m.GU, m.Hq, nra, m.bounds_dev + rg.a, nx, tail_at + eo, ra, m.row_sd + ra, m.cs, kFF);
                                         else if (lay.native && lay.fmt[(size_t) l].tail_off)
@@ -7539,6 +7544,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 gu.w_ptrs = in_place ? gu_at : nullptr;
                                 if (tok_rows_l) { gu.y_rows = m.src_dev; gu.y_count = T; }
                                 m.mmq_ctx->run(gu, m.cs);
+                                pt.mark(kPfSwiglu, cs);
                                 if (sq)
                                     mmq::swiglu_quant(m.GU + r0 * kFF2, m.Hq, nr, m.bounds_dev + j0, ngx, tail_at, r0,
                                                       m.row_sd + r0, m.cs, kFF);

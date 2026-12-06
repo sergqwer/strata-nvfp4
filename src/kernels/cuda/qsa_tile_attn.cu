@@ -6,6 +6,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cfloat>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -33,13 +34,15 @@ static_assert(4 * TQ <= 32, "qsa_tile_attn: the per-block mask holds 4 cells x T
 #define STRATA_TA_SM80 0
 #endif
 
-struct USmem {                  // the window's union
+template <int TQN, typename MT>
+struct USmemT {                 // the window's union (TQN queries, MT: a 4-cell block's mask, 4 * TQN bits)
     uint32_t bitmap[WB / 32];
     int ublk[CAP];
-    uint32_t umask[CAP];        // bit 4 * query + cell % 4
-    int ptr[TQ], nq[TQ], e1[TQ], e2[TQ];
+    MT umask[CAP];              // bit 4 * query + cell % 4
+    int ptr[TQN], nq[TQN], e1[TQN], e2[TQN];
     int B0, Bend, U, done;
 };
+using USmem = USmemT<TQ, uint32_t>;
 struct TSmemI8 {                // int8 KV: raw codes land, then become FP16 codes (K row-major, V transposed)
     int8_t rk[CH][HD];          // raw K codes, 16-byte pieces XOR-swizzled by the cell
     int8_t rv[CH][HD];
@@ -142,26 +145,27 @@ __device__ __forceinline__ void cp_wait1() {
 
 // The next window of the tile's selections into u: [B0, Bend) in 4-cell blocks, at most CAP of them in the union (a window
 // with more is cut after its CAP-th block); returns false when every query's list is used up.
-__device__ bool next_window(USmem& u, const int32_t* __restrict__ ids, int q0, int cap, int t, int lane, int warp) {
-    if (t < TQ) u.e1[t] = u.ptr[t] < u.nq[t] ? __ldg(ids + (size_t) (q0 + t) * cap + u.ptr[t]) : INT_MAX;
+template <int NTH = 128, int TQN = TQ, typename MT = uint32_t>
+__device__ bool next_window(USmemT<TQN, MT>& u, const int32_t* __restrict__ ids, int q0, int cap, int t, int lane, int warp) {
+    if (t < TQN) u.e1[t] = u.ptr[t] < u.nq[t] ? __ldg(ids + (size_t) (q0 + t) * cap + u.ptr[t]) : INT_MAX;
     __syncthreads();
     if (t == 0) {
         int mn = INT_MAX;
 #pragma unroll
-        for (int j = 0; j < TQ; ++j) mn = min(mn, u.e1[j]);
+        for (int j = 0; j < TQN; ++j) mn = min(mn, u.e1[j]);
         u.done = mn == INT_MAX;
         u.B0 = mn == INT_MAX ? 0 : mn >> 2;
     }
     __syncthreads();
     if (u.done) return false;
     const int B0 = u.B0;
-    if (t < TQ) u.e1[t] = lower_bound_i(ids + (size_t) (q0 + t) * cap, u.ptr[t], u.nq[t], (B0 + WB) * 4);
-    for (int i = t; i < WB / 32; i += 128) u.bitmap[i] = 0u;
+    if (t < TQN) u.e1[t] = lower_bound_i(ids + (size_t) (q0 + t) * cap, u.ptr[t], u.nq[t], (B0 + WB) * 4);
+    for (int i = t; i < WB / 32; i += NTH) u.bitmap[i] = 0u;
     __syncthreads();
 #pragma unroll 1
-    for (int j = 0; j < TQ; ++j) {
+    for (int j = 0; j < TQN; ++j) {
         const int32_t* L = ids + (size_t) (q0 + j) * cap;
-        for (int i = u.ptr[j] + t; i < u.e1[j]; i += 128) {
+        for (int i = u.ptr[j] + t; i < u.e1[j]; i += NTH) {
             const int b = (__ldg(L + i) >> 2) - B0;
             atomicOr(&u.bitmap[b >> 5], 1u << (b & 31));
         }
@@ -195,24 +199,24 @@ __device__ bool next_window(USmem& u, const int32_t* __restrict__ ids, int q0, i
     if (t == 0) u.Bend = u.done ? u.ublk[CAP - 1] + 1 : B0 + WB;
     __syncthreads();
     const int U = u.U, Bend = u.Bend;
-    if (t < TQ) u.e2[t] = Bend == B0 + WB ? u.e1[t] : lower_bound_i(ids + (size_t) (q0 + t) * cap, u.ptr[t], u.e1[t], Bend * 4);
-    for (int i = t; i < U; i += 128) u.umask[i] = 0u;
+    if (t < TQN) u.e2[t] = Bend == B0 + WB ? u.e1[t] : lower_bound_i(ids + (size_t) (q0 + t) * cap, u.ptr[t], u.e1[t], Bend * 4);
+    for (int i = t; i < U; i += NTH) u.umask[i] = (MT) 0;
     __syncthreads();
 #pragma unroll 1
-    for (int j = 0; j < TQ; ++j) {
+    for (int j = 0; j < TQN; ++j) {
         const int32_t* L = ids + (size_t) (q0 + j) * cap;
-        for (int i = u.ptr[j] + t; i < u.e2[j]; i += 128) {
+        for (int i = u.ptr[j] + t; i < u.e2[j]; i += NTH) {
             const int cell = __ldg(L + i), b = cell >> 2;
             int lo = 0, hi = U;
             while (lo < hi) {
                 const int m = (lo + hi) >> 1;
                 if (u.ublk[m] < b) lo = m + 1; else hi = m;
             }
-            atomicOr(&u.umask[lo], 1u << (4 * j + (cell & 3)));
+            atomicOr(&u.umask[lo], (MT) 1 << (4 * j + (cell & 3)));
         }
     }
     __syncthreads();
-    if (t < TQ) u.ptr[t] = u.e2[t];
+    if (t < TQN) u.ptr[t] = u.e2[t];
     if (t == 0) u.done = 0;
     return true;
 }
@@ -563,6 +567,71 @@ __global__ void __launch_bounds__(128, (I8 || NST == 2) ? 1 : 2) tile_attn_kerne
     }
 }
 
+#include "qsa_tile_attn_i8m.inc"
+
+// STRATA_QSA_TILE_I8M: 1 (default) the int8 K/V tile on int8 tensor cores (qsa_tile_attn_i8m.inc), 0 the FP16-MMA kernel;
+// STRATA_QSA_I8M_PP: p's byte planes, 3 (24-bit, default) or 2 (16-bit)
+int i8m_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_QSA_TILE_I8M");
+        return v == nullptr || v[0] == '\0' ? 1 : std::atoi(v);
+    }();
+    return m;
+}
+int i8m_planes() {
+    static const int pp = [] {
+        const char* v = std::getenv("STRATA_QSA_I8M_PP");
+        return v != nullptr && std::atoi(v) == 2 ? 2 : 3;
+    }();
+    return pp;
+}
+// STRATA_QSA_I8M_TQ: queries a block, 8 (default: 4 warps, 2 blocks an SM) or 16 (8 warps, one block an SM: the union
+// read per query falls 41.6% -> 31.5% of the selections at 49K, but 64K attn 680 -> 872 ms)
+int i8m_tq() {
+    static const int tq = [] {
+        const char* v = std::getenv("STRATA_QSA_I8M_TQ");
+        return v != nullptr && std::atoi(v) == 16 ? 16 : 8;
+    }();
+    return tq;
+}
+template <int PP, int TQN>
+bool launch_i8m(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, int dev) {
+    static bool attr[64] = {}, bad[64] = {};
+    const int bytes = (int) sizeof(TSmemI8M<TQN>);
+    if (bad[dev]) return false;
+    if (!attr[dev]) {
+        if (cudaFuncSetAttribute(tile_attn_i8m_kernel<PP, TQN>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            bad[dev] = true;
+            return false;
+        }
+        attr[dev] = true;
+        if (static bool said = false; !said) {
+            said = true;
+            std::fprintf(stderr, "strata prefill: QSA attention over each %d-query tile's union of selected cells (int8 KV on int8 "
+                                 "tensor cores, q 16-bit, p %d-bit fixed point, %d B of shared memory a block; "
+                                 "STRATA_QSA_TILE_I8M=0: the FP16-MMA tile)\n", TQN, 8 * PP, bytes);
+        }
+    }
+    if (static bool dbg_set = false; !dbg_set) {
+        dbg_set = true;
+        const char* v = std::getenv("STRATA_I8M_DBG");
+        const int d = v ? std::atoi(v) : 0;
+        cudaMemcpyToSymbol(g_i8m_dbg, &d, sizeof d);
+    }
+    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+    const unsigned tiles = (unsigned) ((n_q + TQN - 1) / TQN);
+    tile_attn_i8m_kernel<PP, TQN><<<dim3(tiles, (unsigned) s.n_head_kv), TQN * 16, bytes, st>>>(
+        q, pools, ids, steps, (int) n_q, (int) s.n_head_kv, (int) s.page_size, scale_log2, attn, (int) cap);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_tile_attn (i8m): %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
 template <bool I8>
 bool launch_tile(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, int dev) {
@@ -623,6 +692,15 @@ bool qsa_tile_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids
         cc[dev] = major > 0 ? strata::cc_major_of(major) : -1;   // STRATA_EMULATE_CC counts (sm_75: qsa_prompt_attn)
     }
     if (cc[dev] < 8) return false;
+    if (i8 && i8m_mode() != 0) {
+        const cudaStream_t cs = (cudaStream_t) stream;
+        const int pp = i8m_planes(), tq = i8m_tq();
+        const bool ok = pp == 3 ? (tq == 16 ? launch_i8m<3, 16>(q, pools, ids, steps, cap, s, attn, n_q, cs, dev)
+                                            : launch_i8m<3, 8>(q, pools, ids, steps, cap, s, attn, n_q, cs, dev))
+                                : (tq == 16 ? launch_i8m<2, 16>(q, pools, ids, steps, cap, s, attn, n_q, cs, dev)
+                                            : launch_i8m<2, 8>(q, pools, ids, steps, cap, s, attn, n_q, cs, dev));
+        if (ok) return true;
+    }
     return i8 ? launch_tile<true>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, dev)
               : launch_tile<false>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, dev);
 }
