@@ -43,6 +43,22 @@ void kv_rot_append_q8(float* kcur, float* vcur, int8_t* k_q, int8_t* v_q, uint16
 void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host = nullptr);
+/// bat2: kv_rot_append_q8 for the rows of a batch window, token t into its own slot's pools r[t] (its VRAM pools and page
+/// table, and its host copy when streamed) - one launch instead of the two rotations and a kv_append_q8_step per row,
+/// bitwise the same stores (the same device code per row).
+struct KvQ8PoolsRows {
+    static constexpr int kMax = 8;
+    struct Row {
+        int8_t* k_q = nullptr;
+        int8_t* v_q = nullptr;
+        uint16_t* k_scale = nullptr;
+        uint16_t* v_scale = nullptr;
+        const int32_t* table = nullptr;
+        KvHostPools host;
+    } r[kMax];
+};
+void kv_rot_append_q8_rows(float* kcur, float* vcur, const KvQ8PoolsRows& rows, const int32_t* step, int step_stride,
+                           int n_tok, const QsaShapes& s, void* stream);
 
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch `[id][kv_head][head_dim]`; the grid is sized by
 /// `max_ids` (capacity), the kernel reads the real count from `step`.

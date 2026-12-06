@@ -2338,9 +2338,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // launch, bitwise the three kernels (qsa_post_parity)
                 const bool kv_post = qb && st.kv_rot && st.kv_int8 && !st.kv_hybrid && !st.kv_q4 && dec_batch &&
                                      !g_no_batch_kv && !batch_rec_ && kv_rot_append_q8_usable((int) HD);
+                // bat2: a batch window's rows - each into its own slot's pools - the same rotation + INT8 append in one
+                // launch (kv_rot_append_q8_rows) instead of two rotations and a kv_append_q8_step per row.
+                // STRATA_BATCH_KV_ROWS=0: the per-row path.
+                static const bool kv_rows_env = [] { const char* e = std::getenv("STRATA_BATCH_KV_ROWS"); return !(e != nullptr && e[0] == '0'); }();
+                bool kv_post_rows = kv_rows_env && qb && batch_rec_ && te - tb <= KvQ8PoolsRows::kMax && kv_rot_append_q8_usable((int) HD);
+                for (int t = tb; kv_post_rows && t < te; ++t) {
+                    const QsaState& sx = slot_ss(t).qsa_states[qi];
+                    kv_post_rows = sx.kv_rot && sx.kv_int8 && !sx.kv_hybrid && !sx.kv_q4;
+                }
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
-                if (kv_post) {   // the rotation of K and V and the INT8 append: below, in one launch
+                if (kv_post || kv_post_rows) {   // the rotation of K and V and the INT8 append: below, in one launch
                 } else if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
@@ -2379,6 +2388,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
                                            kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                } else if (kv_post_rows) {
+                    KvQ8PoolsRows pr;
+                    for (int t = tb; t < te; ++t) {
+                        const QsaState& sx = slot_ss(t).qsa_states[qi];
+                        KvQ8PoolsRows::Row& r = pr.r[t - tb];
+                        r.k_q = sx.k_q; r.v_q = sx.v_q; r.k_scale = sx.k_scale; r.v_scale = sx.v_scale;
+                        r.table = sx.page_table; r.host = sx.host;
+                    }
+                    kv_rot_append_q8_rows(kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, pr, step_ + tb * kStepCount, kStepCount,
+                                          te - tb, s, cs);
                 } else
                 for (int t = tb; t < te; ++t) {
                     const QsaState& st = slot_ss(t).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
