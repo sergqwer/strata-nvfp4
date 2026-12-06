@@ -141,6 +141,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/spec_controller.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
@@ -17048,6 +17049,13 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
+        // decode round 3, STRATA_SPEC_ADAPT (opt-in; qwengine's SpeculationController, spec_controller.hpp): the serve window of the active
+        // drafter picked per round from its learned latency L(T) and per-position acceptance.  1: DFlash2 full block or plain (qwengine's
+        // DFlash mode), the MTP among its drafts; 2: every width 1..cap with probes; 3: as 2 but at most the --draft-conf width
+        static const int spec_adapt = [] { const char* e = std::getenv("STRATA_SPEC_ADAPT"); return e ? std::atoi(e) : 0; }();
+        static const bool spec_adapt_log = std::getenv("STRATA_SPEC_ADAPT_LOG") != nullptr;
+        strata::spec::SpecController adapt_df2(true), adapt_mtp(false);
+        bool adapt_round = false;   // this round's width came from the controller (its time and outcome are recorded)
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
         struct DraftBandit { double tps[2] = {0, 0}; int n[2] = {0, 0}; int64_t reqs = 0; };   // [1] = DFlash2, [0] = MTP: decode tok/s of finished requests (--draft-rule learn)
         std::unordered_map<uint64_t, DraftBandit> bandit;
@@ -23002,6 +23010,13 @@ int main(int argc, char** argv) {
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data(); wr.mtp_cum_th = use_mtp ? mtp.cum_th() : 0.0f;
                         T = strata::spec::choose_window(wr);
                     }
+                    adapt_round = false;
+                    if (spec_adapt > 0 && draft_on && !first_window) {
+                        strata::spec::SpecController& sc = req_df2 ? adapt_df2 : adapt_mtp;
+                        const int avail = req_df2 && spec_adapt != 3 ? S_mtp - 1 : T - 1;   // DFlash2 drafts the whole block; the MTP its chain
+                        T = 1 + sc.decide(avail, spec_adapt == 1 && req_df2).k;
+                        adapt_round = true;
+                    }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
@@ -23462,6 +23477,11 @@ int main(int argc, char** argv) {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
+                    if (adapt_round && !merged && !from_sfx) {
+                        strata::spec::SpecController& sc = req_df2 ? adapt_df2 : adapt_mtp;
+                        sc.record_step(T, msd(tw0, tw3) * 1e-3);
+                        sc.record_outcome(T - 1, a);
+                    }
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
@@ -23561,6 +23581,15 @@ int main(int argc, char** argv) {
                 const double tps = 1000.0 * (double) produced_n / decode_ms;
                 b.tps[w] = b.n[w] == 0 ? tps : 0.65 * b.tps[w] + 0.35 * tps;
                 ++b.n[w];
+            }
+            if (spec_adapt > 0 && spec_adapt_log) {
+                const strata::spec::SpecController& sc = req_df2 ? adapt_df2 : adapt_mtp;
+                std::fprintf(stderr, "strata spec-adapt: %s D %.3f ms gamma %.3f a1..7 %.2f %.2f %.2f %.2f %.2f %.2f %.2f k0..7 %llu %llu %llu %llu %llu %llu %llu %llu probes %llu\n",
+                             req_df2 ? "dflash2" : "mtp", sc.base_seconds() * 1e3, sc.token_share(), sc.acceptance(1), sc.acceptance(2), sc.acceptance(3),
+                             sc.acceptance(4), sc.acceptance(5), sc.acceptance(6), sc.acceptance(7),
+                             (unsigned long long) sc.decisions(0), (unsigned long long) sc.decisions(1), (unsigned long long) sc.decisions(2),
+                             (unsigned long long) sc.decisions(3), (unsigned long long) sc.decisions(4), (unsigned long long) sc.decisions(5),
+                             (unsigned long long) sc.decisions(6), (unsigned long long) sc.decisions(7), (unsigned long long) sc.probes());
             }
             if (draft_log && use_df2)
                 std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round)\n",
