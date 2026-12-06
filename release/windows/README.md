@@ -1,8 +1,14 @@
 # Strata NVFP4 — ready-made engine for Windows
 
-Qwen3.8-Flash-Next (125B hybrid MoE), the original model with every expert NVFP4 by this fork's GPTQ, on one GeForce
-RTX 20, 30, 40 or 50 card with 12 GB of VRAM or more and 64 GB of RAM or more - text and pictures. Censored as Qwen
-ships it; a switch turns that off (see Censorship).
+Two models, text and pictures, each on one GeForce RTX 20, 30, 40 or 50 card:
+
+- **Qwen3.8-Flash-Next** (125B hybrid MoE), the original model with every expert NVFP4 by this fork's GPTQ: 12 GB of
+  VRAM or more and 64 GB of RAM or more (the sections below until *Qwen4-35B-A3B Geode q4i*);
+- **Qwen4-35B-A3B Geode q4i** (35B MoE, 3B active) with Geode's q4i GPTQ pack: 8 GB of VRAM and 32 GB of RAM, or 6 GB and 48 GB (see [Qwen4-35B-A3B Geode q4i](#qwen4-35b-a3b-geode-q4i)).
+
+`prepare-model.cmd` asks which (or `prepare-model.cmd flash-next | qwen4 | qwen4-uncensored`); `start-server.cmd`
+starts the one prepared last (`start-server.cmd qwen4`, `flash-next`, ... picks one; `--pick` asks). Both are censored
+as Qwen ships them; a switch turns that off (see Censorship).
 Source, measurements and how it works: https://github.com/sergqwer/strata-nvfp4
 
 ## What you need
@@ -72,6 +78,44 @@ It sends the key only while the server answers and nothing while the page sits i
 when idle; only a chat you send wakes it. What the new interface leaves out here: downloading, loading, tuning and
 serving models (that is `prepare-model.cmd` and `start-server.cmd`), updating (`update.cmd`), sharing on the network
 and the coding agent (not part of this release). It listens on 127.0.0.1 only.
+
+## Qwen4-35B-A3B Geode q4i
+
+`prepare-model.cmd qwen4` downloads [Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata](https://huggingface.co/Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata)
+(44.3 GB into `models\qwen4-geode-q4i`, each file checked against its SHA-256) and writes
+`config\strata-qwen4-geode-q4i.json` and `...-uncensored.json` for this PC's card and RAM - nothing to set by hand
+(`python tools\bundle_model.py --plan` shows what it chose). It runs on `engine\strata-q4lite.exe`, the fork's Qwen4
+engine. On a card with 30 GB of VRAM or more it also fetches RadixArk's DFlash2 drafter (0.8 GB) from its own
+repository and packs it here; everywhere else the model's MTP layer drafts.
+
+| PC (card, RAM) | context | drafting | decode tok/s (en / code / uk) | prompt tok/s (43K) | pictures |
+| --- | ---: | --- | --- | ---: | --- |
+| RTX 5090 32 GB, 128 GB | 524,288 | DFlash2 + MTP | 564 / 879 / 424 | 17,594 | GPU, 4,096 tokens |
+| 16 GB sm_89 (RTX 40), 64 GB * | 524,288 | MTP 2 | 352 / 387 / 397 | 10,988 | GPU, 4,096 tokens |
+| 12 GB sm_86 (RTX 30), 64 GB * | 524,288 | MTP 2 | 348 / 376 / 383 | 10,443 | GPU, 4,096 tokens |
+| 8 GB sm_89 (RTX 40), 64 GB * | 524,288 | MTP 2 | 220 / 288 / 265 | 4,841 | GPU, 4,096 tokens |
+| 6 GB sm_75 (RTX 20), 64 GB * | 524,288 | MTP 2 | 151 / 172 / 186 | 7,438 | CPU, 1,024 tokens |
+| 12 GB sm_86 (RTX 30), 32 GB * | 524,288 | MTP 2 | 139 / 154 / 180 | 1,809 | CPU, 1,024 tokens |
+| 8 GB sm_86 (RTX 30), 32 GB * | 262,144 | MTP 2 | 123 / 144 / 147 | 7,575 | CPU, 1,024 tokens |
+| RTX 4060 Laptop 8 GB, 64 GB (real) | 524,288 | MTP 2 | 113-118 | ~1,800-2,000 | GPU |
+| 6 GB card, 32 GB | - | - | setup refuses: ~30 tok/s and under 10 GB of RAM left | - | - |
+
+Greedy, 256 tokens a chat, the release build, the n-gram table read from the SSD. \* emulated on the RTX 5090: the
+card's generation by a PTX build (`STRATA_EMULATE_CC`), its memory by a VRAM reserve, the PC's RAM by locked pages, so
+the memory classes are real but the bandwidth is the 5090's: real cards of that class decode slower. Free RAM stayed at
+14 GB or more in every supported class.
+
+- **Uncensored:** `prepare-model.cmd qwen4-uncensored` (or `start-server.cmd qwen4-uncensored`) starts it with Geode's
+  refusal mask on by default; it is loaded either way and the chat page's *Disable censorship* switch or the API's
+  `"uncensored"` changes it per request. Removing refusals removes a safety behaviour: what it writes is your responsibility.
+- **Pictures** are read on the GPU in borrowed expert-cache slots (under a second); with less than 36 GB of RAM the
+  CPU reader reads them, smaller (up to 1,024 picture tokens) and slower.
+- **Context:** 524,288 tokens with 60 GB of RAM or more (the K/V streams from RAM) or a 12 GB card; with less RAM 262,144
+  on an 8 GB card (65,536 on a 6 GB card with 48-60 GB).
+- **The n-gram table** (20 GB) is read from the SSD as needed: keep `models\` on an NVMe drive. `"--ple-io", "ram"` added
+  to the run config's `args` keeps it in RAM (about 19 GB more RAM used, 1-3% faster on an RTX 5090).
+- **Not enough:** below 8 GB of VRAM with 32 GB of RAM, below 6 GB of VRAM, below 32 GB of RAM or older than an RTX 20,
+  `prepare-model.cmd qwen4` says why and stops.
 
 ## Updating
 
@@ -145,7 +189,7 @@ per tool turn (~0.5 s).
 
 | | |
 | --- | --- |
-| `engine\` | `strata.exe`, `strata-vision.exe` (the image encoder), NVIDIA cuBLAS (`cublas64_13.dll`, `cublasLt64_13.dll`), `BUILD.json` |
+| `engine\` | `strata.exe` (Flash-Next), `strata-q4lite.exe` (Qwen4-35B-A3B), `strata-vision.exe` (the image encoder), NVIDIA cuBLAS (`cublas64_13.dll`, `cublasLt64_13.dll`), `BUILD.json` |
 | `serve\` | the server and its chat page |
 | `app\host\`, `node\` | the new interface (upstream Strata's app page and its host) and the Node.js that runs it |
 | `tools\` | `bundle_model.py` (what `prepare-model.cmd` runs), the updater, and the converters for making a pack yourself (with `third_party\llama.cpp\`, llama.cpp's at its pinned commit) |

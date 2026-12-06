@@ -4,6 +4,27 @@ Every release of Strata NVFP4, the newest first. Each version links to its GitHu
 changed in it; [docs/NVFP4.md](docs/NVFP4.md) has the measurements behind each one. Back to the
 [README](README.md); this page replaces its What's new list.
 
+## 0.2.15-nvfp4.8
+
+Released 2026-12-06: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.8).
+
+- **New model: Qwen4-35B-A3B with Geode's q4i GPTQ pack (0.2.15-nvfp4.8).** It handles text and pictures, on any RTX 20-50
+  card with 8 GB of VRAM and 32 GB of RAM, or 6 GB and 48 GB. It runs on the fork's own Qwen4 engine,
+  `engine\strata-q4lite.exe`. `prepare-model.cmd qwen4` (or setup: *Qwen4-35B-A3B Geode q4i*) downloads the files.
+  The download is 44.3 GB, from [Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata](https://huggingface.co/Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata).
+  It then picks the context, the drafter, the prompt chunk, the picture size and the VRAM reserve for the PC.
+  - On an RTX 5090: 564-879 tokens/s, a 43K prompt at 17.6K tokens/s and a 512K prompt at 15.2K tokens/s, with DFlash2
+    drafting.
+  - On an RTX 4060 Laptop with 64 GB: 113-118 tokens/s.
+  - `qwen4-uncensored` turns Geode's refusal mask on by default; a switch changes it per request
+    ([README](README.md#qwen4-35b-a3b-geode-q4i)).
+- **Pictures for Qwen4.** The vision encoder waits in pinned RAM. It reads a picture on the GPU in borrowed expert-cache
+  slots, only for requests that carry a picture.
+- **Flash-Next unchanged.** Same tokens and first-token logits as 0.2.15-nvfp4.7 on 6 prompts, with low-RAM mode
+  included. Decode and prompt speed are the same.
+- **Update:** close the server. In a clone run `UPDATE.bat`; in the release folder run `update.cmd`. Flash-Next needs no
+  new model files; for Qwen4 run `prepare-model.cmd qwen4`.
+
 ## 0.2.15-nvfp4.7
 
 Released 2026-11-21: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.7).

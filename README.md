@@ -1,18 +1,70 @@
 # Strata NVFP4
 
 **Qwen3.8-Flash-Next (125B hybrid MoE) with NVFP4 experts on one RTX 20, 30, 40 or 50 card (12 GB of VRAM or more)
-and 64 GB of RAM or more, text and pictures.** A fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), on
-upstream 0.2.15 (its engine, server and setup; not its app or installers). Setup installs, ready-made from Hugging Face, the original Qwen in NVFP4 (our GPTQ, or NVIDIA's
-checkpoint converted), censored as Qwen ships it; on ours an opt-in switch turns the censorship off. Upstream's GGUF
-models are still offered.
+and 64 GB of RAM or more, and Qwen4-35B-A3B with Geode's q4i GPTQ pack on any RTX 20-50 card with 8 GB of VRAM and
+32 GB of RAM (6 GB with 48 GB) - text and pictures.** A fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), on upstream 0.2.15
+(its engine, server and setup; not its app or installers). Setup installs, ready-made from Hugging Face, the original
+Qwen3.8-Flash-Next in NVFP4 (our GPTQ, or NVIDIA's checkpoint converted) or Qwen4-35B-A3B Geode q4i, censored as Qwen
+ships them; an opt-in switch turns the censorship off. Upstream's GGUF models are still offered.
 
 ## Get started
 
 Windows: download `strata-nvfp4-v<version>-windows-x64.zip` from the [latest release](https://github.com/sergqwer/strata-nvfp4/releases/latest),
-run `prepare-model.cmd`, then `start-server.cmd` ([its README](release/windows/README.md)). Or clone this repository and
-run `START-HERE.bat` (Linux: `./setup.sh`). The full steps and what the PC needs: [Install and run](docs/fork/INSTALL.md).
+run `prepare-model.cmd` and pick the model (or name it: `prepare-model.cmd flash-next`, `qwen4` or
+`qwen4-uncensored`), then `start-server.cmd` ([its README](release/windows/README.md)). Or clone this repository and
+run `START-HERE.bat` (Linux: `./setup.sh`) and choose the model there. The full steps and what the PC needs:
+[Install and run](docs/fork/INSTALL.md).
 
-## Models
+## Qwen4-35B-A3B Geode q4i
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B MoE, 3B active, a 20B n-gram table, pictures) with
+[Geode](https://huggingface.co/Maximilian228/Geode-Qwen4-35B-A3B)'s q4i GPTQ pack, converted for this fork's own
+Qwen4 engine (`engine\strata-q4lite.exe`, the q4_lite geometry, beside the Flash-Next engine). Files:
+[Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata](https://huggingface.co/Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata),
+44.3 GB. You only pick the model: setup reads the card's memory and generation and the installed RAM and writes the
+context, the drafter, the prompt chunk, the picture size and the VRAM reserve.
+
+| PC (card, RAM) | context | drafting | decode tok/s (en / code / uk) | prompt tok/s (43K) | pictures |
+| --- | ---: | --- | --- | ---: | --- |
+| RTX 5090 32 GB, 128 GB | 524,288 | DFlash2 + MTP | 564 / 879 / 424 | 17,594 | GPU, 4,096 tokens |
+| 16 GB sm_89 (RTX 40), 64 GB * | 524,288 | MTP 2 | 352 / 387 / 397 | 10,988 | GPU, 4,096 tokens |
+| 12 GB sm_86 (RTX 30), 64 GB * | 524,288 | MTP 2 | 348 / 376 / 383 | 10,443 | GPU, 4,096 tokens |
+| 8 GB sm_89 (RTX 40), 64 GB * | 524,288 | MTP 2 | 220 / 288 / 265 | 4,841 | GPU, 4,096 tokens |
+| 6 GB sm_75 (RTX 20), 64 GB * | 524,288 | MTP 2 | 151 / 172 / 186 | 7,438 | CPU, 1,024 tokens |
+| 12 GB sm_86 (RTX 30), 32 GB * | 524,288 | MTP 2 | 139 / 154 / 180 | 1,809 | CPU, 1,024 tokens |
+| 8 GB sm_86 (RTX 30), 32 GB * | 262,144 | MTP 2 | 123 / 144 / 147 | 7,575 | CPU, 1,024 tokens |
+| RTX 4060 Laptop 8 GB, 64 GB (real) | 524,288 | MTP 2 | 113-118 | ~1,800-2,000 | GPU |
+| 6 GB card, 32 GB | - | - | setup refuses: ~30 tok/s and under 10 GB of RAM left | - | - |
+
+Greedy, 256 tokens a chat, the release build, the n-gram table read from the SSD. \* emulated on the RTX 5090: the
+card's generation by a PTX build (`STRATA_EMULATE_CC`), its memory by a VRAM reserve, the PC's RAM by locked pages, so
+the memory classes are real but the bandwidth is the 5090's: real cards of that class decode slower. Free RAM stayed at
+14 GB or more in every supported class.
+
+- **Accuracy:** Geode's pack against the BF16 model, on 4,472 tokens of the BF16 model's own answers: KL 0.080, the
+  same top token 93.5% of the time ([its card](https://huggingface.co/Maximilian228/Geode-Qwen4-35B-A3B)). The engine
+  reproduces the pack's reference; drafting changes only the speed.
+- **RAM:** with 48 GB or more every expert (18 GB) waits in RAM; with 60 GB or more the K/V cache also streams from
+  pinned RAM, so even a 6-8 GB card takes the full 524,288-token context. On a 32 GB PC the engine keeps only the
+  experts the card does not hold (10 GB stay free for Windows), keeps the K/V on the card (262,144 tokens on an 8 GB
+  card) and reads pictures on the CPU; a 6 GB card needs 48 GB. The n-gram table (20 GB) is read from the SSD as needed
+  (keep the model on an NVMe drive; on the RTX 5090 that costs 0.5% of a 512K prompt and 1-3% of decode, and leaves
+  ~19 GB of RAM free); `"--ple-io", "ram"` in the run config keeps it in RAM.
+- **Pictures:** the vision encoder (BF16, 0.9 GB) waits in pinned RAM and reads a picture on the GPU in about 1.1 GB of
+  borrowed expert-cache slots (under a second on the RTX 5090), so text runs see no VRAM taken; 4,096 picture tokens
+  where the GPU path is available, 1,024 on the CPU reader.
+- **Drafting:** RTX 5090-class cards draft with RadixArk's DFlash2 drafter (Auto, the MTP layer beside it); setup
+  downloads it from [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), whose
+  repository states no licence, and packs it on the PC. Other cards draft with the pack's MTP layer (2-3 drafts).
+- **Uncensored:** Geode's refusal mask (layers 13-32, s = 0.625) is always loaded; `prepare-model.cmd qwen4-uncensored`
+  (setup: *Qwen4-35B-A3B Geode q4i, uncensored*) makes it on by default, and the chat page's *Disable censorship*
+  switch or the API field `"uncensored"` changes it per request. Measured: refusal probes 4/4 refused with it off, 0/4
+  with it on. What the model writes with it on is your responsibility.
+- **Minimum:** an RTX 20 (Turing) or newer with 8 GB of VRAM and 32 GB of RAM, or 6 GB and 48 GB; ~45 GB of disk.
+  Below that setup says why and stops.
+
+## Flash-Next models
+
 
 Accuracy against Qwen3.8-Flash-Next with every routed expert in Q8_0, speed on an RTX 5090 with 128 GB of RAM.
 Setup downloads the models it names; each Hugging Face card has its measurements and how to run the
@@ -99,6 +151,13 @@ files by hand.
   pinned commit `3cf03257f219afbe7334045ff7c6a06ac68c627d`; its converter and `gguf-py` ship with the Windows zip.
 - The DFlash2 drafter: [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
   by Inco AI (Apache-2.0).
+- Qwen4-35B-A3B: the model by the Qwen team ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B),
+  Apache-2.0); Geode's q4i GPTQ pack and refusal mask ([Maximilian228/Geode-Qwen4-35B-A3B](https://huggingface.co/Maximilian228/Geode-Qwen4-35B-A3B),
+  Apache-2.0); RadixArk's DFlash2 drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
+  no licence stated: fetched from there, not redistributed); upstream Strata's Qwen4 engine work (the q4_lite
+  geometry), which this fork's Qwen4 engine is ported from; Basalt's Qwen4 tile attention scheme; and
+  [qwengine](https://github.com/satellitedown/qwengine) by satellitedown (Apache-2.0), whose DFlash2 tap and adaptive
+  speculation controller (`include/strata/spec/spec_controller.hpp`, opt-in) this fork took.
 - The models: [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team (Qwen Community
   License 1.0); NVIDIA's [NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) and
   [FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoints (the NVIDIA Open Model License; FP4-Local: the NVIDIA Open Model Agreement);
@@ -116,7 +175,8 @@ files by hand.
 ## License
 
 MIT, as upstream ([LICENSE](LICENSE), copyright Niko1221 and the Strata contributors). llama.cpp / ggml code compiled
-into the build is MIT as well. Code ported from Basalt is MIT, copyright Jesús Gulfo ([LICENSE.basalt](LICENSE.basalt)).
+into the build is MIT as well. Code ported from Basalt is MIT, copyright Jesús Gulfo ([LICENSE.basalt](LICENSE.basalt)). Code ported from qwengine is Apache-2.0
+([LICENSE.qwengine](LICENSE.qwengine)).
 
 ## Star History
 

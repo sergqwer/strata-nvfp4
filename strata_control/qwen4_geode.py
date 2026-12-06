@@ -139,6 +139,11 @@ def plan(hw: Hardware) -> Plan:
     if hw.ram_gib and hw.ram_gib < 30:
         raise Unsupported(f"{hw.ram_gib:.0f} GB of RAM is installed; this model needs 32 GB or more (the experts the card "
                           "does not hold, 18 GB in all, wait in RAM)")
+    if gib < 7 and hw.ram_gib and hw.ram_gib < 44:
+        # measured (6 GB card emulated with 32 GB of RAM): 28-40 tok/s, 527 tok/s of prompt and under 10 GB of RAM left
+        raise Unsupported(f"{hw.name or 'the card'} has {gib:.1f} GB of VRAM and the PC {hw.ram_gib:.0f} GB of RAM: with a "
+                          "6 GB card this model needs 48 GB of RAM or more (with 32 GB the card's expert cache is almost "
+                          "empty, it ran at ~30 tokens/s and left Windows under 10 GB); an 8 GB card works with 32 GB")
     notes: list[str] = []
     # The engine decides the RAM mode itself (0.2.15-nvfp4.8): every expert in RAM where they fit with 16 GiB beside them
     # (a 48 GB PC and up), else its low-RAM mode (the experts the card does not hold pinned in RAM, 10 GiB left free).
@@ -153,10 +158,12 @@ def plan(hw: Hardware) -> Plan:
         p = Plan(MAX_CONTEXT, "mtp", 2, 4096, 700)
     ram = hw.ram_gib or 128.0
     if ram < 60:                    # no KV streaming: the K/V of the whole context on the card
-        if gib < 7:                 # 6 GB: the K/V of 131,072 tokens (1.5 GiB) leaves the experts' minimum cache
-            p.context = 131072
+        if gib < 7:                 # 6 GB: measured, the K/V of 131,072 tokens (1.5 GiB) left no room for the experts' cache
+            p.context = 65536
         elif gib < 10:              # 8 GB (measured on the RTX 4060 Laptop: 524,288 left no room for the cache)
             p.context = 262144
+    if gib < 7:                     # 6 GB: the expert cache has no room for the GPU picture reader (1.1 GB): CPU reader
+        p.image_max_tokens, p.image_min_tokens = 1024, 512
     if ram < 36:                    # the engine's low-RAM mode: pictures on the CPU reader
         p.image_max_tokens, p.image_min_tokens = 1024, 512
         notes.append("with less than 36 GB of RAM the engine keeps only the experts the card does not hold in RAM and pictures "
