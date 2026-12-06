@@ -6396,6 +6396,7 @@ int main(int argc, char** argv) {
     bool ple_auto_ram = false;
     auto tpl = Clock::now();
     std::string ple_open_err;
+    double ple_open_s = 0.0;
     int ple_open_rc = 0;
     auto ple_open_fn = [&]() -> int {
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
@@ -6474,6 +6475,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        ple_open_s = std::chrono::duration<double>(Clock::now() - tpl).count();   // (the print below comes after the join)
         return 0;
     };
     std::thread ple_thread;
@@ -6770,7 +6772,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s%s%s\n",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                          ple_auto_ram ? "--ple-io ram chosen by the residency policy" : "--ple-io ram",
-                         std::chrono::duration<double>(Clock::now() - tpl).count(),
+                         ple_open_s,
                          ple_table.load_note().empty() ? "" : "; ", ple_table.load_note().c_str());
         if (pio.keepalive_ms > 0)
             std::fprintf(stderr, "strata generate: the SSD is kept awake while rows are read: one page of the table after "

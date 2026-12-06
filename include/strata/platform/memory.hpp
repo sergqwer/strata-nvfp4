@@ -43,8 +43,32 @@ bool read_unbuffered(const std::string& path, uint64_t file_off, void* dst, uint
 /// Anonymous memory for a resident copy of a file region (Windows): large pages when SeLockMemoryPrivilege can be
 /// enabled (never pageable, no VirtualLock needed; STRATA_NO_LARGEPAGES skips them), else 4 KiB pages.  `large` says
 /// which; `bytes` is rounded up to what was allocated.  nullptr when even the 4 KiB allocation failed (commit limit).
-void* alloc_resident(uint64_t& bytes, bool& large, std::string& note);
+/// The large pages come with a deadline (alloc_large_pages): on a desktop whose RAM is a full standby list the OS must
+/// evict and compact it into 2 MiB runs first (measured: 19 GiB in 9.3 s after 75 GiB of cached reads, 0.00 s otherwise).
+/// `large_bytes`: the leading bytes in large pages (all, none, or a prefix when the deadline passed: the rest is 4 KiB pages
+/// the caller must lock).
+void* alloc_resident(uint64_t& bytes, uint64_t& large_bytes, std::string& note);
 void free_resident(void* p);
+
+/// Large pages (Windows) for `bytes` (a multiple of GetLargePageMinimum), given up after `deadline_ms`: one virtual range
+/// (a VirtualAlloc2 placeholder) filled with large-page pieces of `piece` bytes one after another; when the deadline
+/// passes or a piece is refused, every piece is freed again and nullptr comes back (the overshoot is at most one piece).
+/// Without VirtualAlloc2 (before Windows 10 1803) one VirtualAlloc of the whole size, no deadline.  `note` says what
+/// happened.  Free with free_large_pages (or free_resident, which knows the blocks this made).  deadline_ms < 0 = none;
+/// STRATA_LARGEPAGE_WAIT_MS overrides it (callers pass their default).
+/// `large_bytes` non-null: on the deadline keep the pieces got so far and fill the rest with 4 KiB pages; *large_bytes =
+/// the large-page prefix.
+void* alloc_large_pages(uint64_t bytes, int deadline_ms, std::string& note, uint64_t piece = 256ull << 20,
+                        uint64_t* large_bytes = nullptr);
+void free_large_pages(void* p);
+/// Whether `bytes` of large pages can be had within `deadline_ms` (alloc_large_pages, then freed at once): for a caller that
+/// needs ONE allocation (the expert arena's cudaHostRegister) - the probe makes the OS free the 2 MiB runs, the caller's own
+/// VirtualAlloc(MEM_LARGE_PAGES) right after takes them; false = take 4 KiB pages instead of waiting minutes.
+bool large_pages_ready(uint64_t bytes, int deadline_ms, std::string& note);
+/// ONE VirtualAlloc(MEM_LARGE_PAGES) of `bytes` (a multiple of the minimum) on a helper thread, waited for at most
+/// `deadline_ms` (< 0: no limit; STRATA_LARGEPAGE_WAIT_MS overrides).  nullptr on refusal or timeout (`note` says which);
+/// a block that arrives after the timeout is freed by the helper.  For the expert arena, which must be one allocation.
+void* alloc_large_pages_single(uint64_t bytes, int deadline_ms, std::string& note);
 
 /// #243, Windows: the GPU's shared (non-local) memory budget and this process's use of it, from DXGI
 /// (IDXGIAdapter3::QueryVideoMemoryInfo, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) for the adapter whose LUID is the

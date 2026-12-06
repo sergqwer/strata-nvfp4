@@ -290,7 +290,7 @@ struct PleTable::Impl {
     bool load_anon(const std::string& p, uint64_t off, uint64_t need, std::string& note) {
         const uint64_t a0 = off & ~(uint64_t) 4095, a1 = (off + need + 4095) & ~(uint64_t) 4095;
         uint64_t bytes = a1 - a0;
-        bool large = false;
+        uint64_t large = 0;   // the large-page prefix (the rest, if any, is 4 KiB pages to lock)
         std::string an;
         const auto t0 = std::chrono::steady_clock::now();
         void* m = strata::platform::alloc_resident(bytes, large, an);
@@ -303,10 +303,11 @@ struct PleTable::Impl {
             return false;
         }
         const auto t2 = std::chrono::steady_clock::now();
-        if (!large) {
-            const strata::platform::LockResult lr = strata::platform::lock_resident(m, bytes);
-            if (!lr.ok || lr.locked_bytes < bytes) {
-                if (lr.locked_bytes > 0) strata::platform::unlock_resident(m, lr.locked_bytes);
+        if (large < bytes) {
+            uint8_t* tail = (uint8_t*) m + large;
+            const strata::platform::LockResult lr = strata::platform::lock_resident(tail, bytes - large);
+            if (!lr.ok || lr.locked_bytes < bytes - large) {
+                if (lr.locked_bytes > 0) strata::platform::unlock_resident(tail, lr.locked_bytes);
                 strata::platform::free_resident(m);
                 note = "lock failed: " + lr.note;
                 return false;
@@ -316,10 +317,10 @@ struct PleTable::Impl {
         auto sec = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
         anon = m;
         anon_bytes = bytes;
-        anon_large = large;
+        anon_large = large == bytes;
         data = (const uint8_t*) m + (off - a0);
         locked = true;
-        char buf[256];
+        char buf[640];
         std::snprintf(buf, sizeof buf, "read unbuffered into %s: alloc %.2f s, read %.2f s (%.2f GiB/s), lock %.2f s", an.c_str(),
                       sec(t0, t1), sec(t1, t2), (double) need / (1ull << 30) / std::max(1e-6, sec(t1, t2)), sec(t2, t3));
         note = buf;

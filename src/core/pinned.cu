@@ -276,18 +276,20 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
         // Round up: the slack is under 2 MB and the tail stays unused.
         const SIZE_T lbytes = (SIZE_T) (((SIZE_T) bytes + large - 1) / large * large);
-        void* p = VirtualAlloc(nullptr, lbytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
-                               PAGE_READWRITE);
+        // qwen4-load: on a desktop whose RAM is a full standby list the OS first evicts it into 2 MiB runs - measured 9.30 s
+        // for this 17 GiB arena after 111 GiB of cached reads (0.00 s otherwise), READY 6.7 -> 16.9 s.  So the allocation runs on
+        // a helper thread and is given up after 1.5 s (STRATA_LARGEPAGE_WAIT_MS; -1 waits as before): 4 KiB pages instead.
+        std::string lp_note;
+        void* p = strata::platform::alloc_large_pages_single(lbytes, 1500, lp_note);
         if (p) {
             got = PageBacking::LargePages;
-            note = "large pages (" + std::to_string((unsigned long long) large) + " B)";
+            note = "large pages (" + std::to_string((unsigned long long) large) + " B, " + lp_note + ")";
             return p;
         }
         // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
         // multiple of the minimum, 1314 is the privilege: without the byte count the three read as one bug.
-        note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B (GetLargePageMinimum=" +
-               std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
-               std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
+        note = lp_note + " for " + std::to_string((unsigned long long) lbytes) + " B (GetLargePageMinimum=" +
+               std::to_string((unsigned long long) large) + "); using 4 KB pages";
     } else if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) {
         note = "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
     } else {
