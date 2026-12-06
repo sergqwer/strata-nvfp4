@@ -9997,6 +9997,15 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // bat3: --no-prefill-borrow given (or implied by the batch's concurrent read) skipped the rule above, which left the elastic K/V
+        // without its free-VRAM budget: every slot's growth took expert cache slots (8 x 8K: 3 x 48 experts evicted, those computed on
+        // the host path - a speed loss and a different arithmetic from the slot run alone).  The same budget here.
+        if (kShapeBuild && kvg_keep_mib < 0 && o.no_prefill_borrow && o.prefill_chunk > 0 && !multi_gpu && stages.empty()) {
+            constexpr int64_t kKeepMib = 3072;
+            kvg_keep_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64 + kKeepMib;
+            std::fprintf(stderr, "strata generate: --no-prefill-borrow: the elastic K/V grows into free VRAM beyond %lld MiB before it takes "
+                                 "expert cache slots\n", (long long) kvg_keep_mib);
+        }
 #endif
     }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
