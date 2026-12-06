@@ -117,6 +117,11 @@ bool native_mmvq_v2_enabled();
 void native_mmvq_set_v2(bool on);
 bool native_q8_0_mmvq_group(int n, const void* const* weights, float* const* y, const int* n_out, const void* x_q8_1,
                             int n_in, int ncols, void* stream);
+/// decode round 3: up to 3 Q4I (type 99) matrices on the same q8_1 input in one launch where native_mmvq would run each
+/// on iq_q4i_mmvq_subw (not under STRATA_DENSE_TC; every matrix needs its registered global): the same bits. false:
+/// nothing launched, run them separately.
+bool native_q4i_mmvq_group(int n, const void* const* weights, float* const* y, const int* n_out, const void* x_q8_1,
+                           int n_in, int ncols, void* stream);
 bool native_q8_0_packed_enabled();
 bool native_q8_0_packed_eligible(int n_in, int n_out);
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out);

@@ -3874,6 +3874,21 @@ void native_scale_rows(float* y, const float* scale, int n_scale, int n_out, int
     launch_check();
 }
 
+bool native_q4i_mmvq_group(int n, const void* const* weights, float* const* y, const int* n_out, const void* x_q8_1,
+                           int n_in, int ncols, void* stream) {
+    if (n < 1 || n > 3 || ncols < 1 || ncols > 8) return false;
+#if !defined(__HIPCC__)
+    if (dense_tc_on() && strata::kernels::dense_tc_supported(99, n_in)) return false;   // q4i_mmvq takes the tensor cores there
+#endif
+    const float* sc[3] = {nullptr, nullptr, nullptr};
+    int ns[3] = {0, 0, 0};
+    for (int m = 0; m < n; ++m) {
+        sc[m] = native_q4i_scale(weights[m], &ns[m]);
+        if (sc[m] == nullptr || (ns[m] != 1 && ns[m] != n_out[m])) return false;
+    }
+    return strata::kernels::iq_q4i_mmvq_subw_group(n, weights, y, n_out, sc, ns, x_q8_1, n_in, ncols, stream);
+}
+
 namespace {
 void q4i_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)

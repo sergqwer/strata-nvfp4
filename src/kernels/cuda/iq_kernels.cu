@@ -2646,6 +2646,53 @@ __global__ void __launch_bounds__(256) q4i_mmvq_subw_kernel(const uint8_t* __res
         if (valid && t == c) y[(size_t) c * n_out + row] = scale == nullptr ? v[c] : v[c] * sc;
 }
 
+// decode round 3 (nsys, T = 8 windows): up to 3 Q4I matrices on the same q8_1 input in one launch, a block's matrix
+// picked by its index (blk[m] <= blockIdx.x < blk[m + 1]); each row's operations are q4i_mmvq_subw_kernel's, so every
+// output is bitwise its separate launch.  The k and v projections of a QSA layer (512 rows each: 32 blocks, run one
+// after the other) and a GDN layer's qkv + z now share one wave.
+struct Q4iGroup {
+    const uint8_t* w[3];
+    float* y[3];
+    const float* sc[3];
+    int nsc[3];
+    int n_out[3];
+    int blk[4];
+};
+template<int NC, int K, int LANES>
+__global__ void __launch_bounds__(256) q4i_mmvq_subw_group_kernel(Q4iGroup g, size_t row_bytes, const block_q8_1* __restrict__ x, int n_in) {
+    const int b = (int) blockIdx.x;
+    const int m = b < g.blk[1] ? 0 : (b < g.blk[2] ? 1 : 2);
+    const int n_out = g.n_out[m];
+    const int t = threadIdx.x % LANES;
+    const int row0 = (b - g.blk[m]) * (256 / LANES) + threadIdx.x / LANES;
+    const bool valid = row0 < n_out;
+    const int row = valid ? row0 : n_out - 1;
+    const int xb = n_in / 32;
+    int off[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) off[c] = c * xb;
+    float v[NC];
+    row_dot_subw<99, NC, K, LANES>(g.w[m] + (size_t) row * row_bytes, x, off, t, v);
+    const float* scale = g.sc[m];
+    const float sc = scale == nullptr ? 1.0f : scale[g.nsc[m] == 1 ? 0 : row];
+    float* y = g.y[m];
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (valid && t == c) y[(size_t) c * n_out + row] = scale == nullptr ? v[c] : v[c] * sc;
+}
+
+template<int K, int LANES>
+void q4i_subw_group_launch(Q4iGroup g, int n, size_t rb, const block_q8_1* x, int n_in, int ncols, cudaStream_t s) {
+    g.blk[0] = 0;
+    for (int m = 0; m < 3; ++m) g.blk[m + 1] = g.blk[m] + (m < n ? (g.n_out[m] + 256 / LANES - 1) / (256 / LANES) : 0);
+    const dim3 grid((unsigned) g.blk[3]);
+    switch (ncols) {
+#define STRATA_Q4IG(N) case N: q4i_mmvq_subw_group_kernel<N, K, LANES><<<grid, 256, 0, s>>>(g, rb, x, n_in); break;
+        STRATA_Q4IG(1) STRATA_Q4IG(2) STRATA_Q4IG(3) STRATA_Q4IG(4) STRATA_Q4IG(5) STRATA_Q4IG(6) STRATA_Q4IG(7) STRATA_Q4IG(8)
+#undef STRATA_Q4IG
+    }
+}
+
 template<int K, int LANES>
 void q4i_subw_launch(const uint8_t* w, size_t rb, const block_q8_1* x, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale,
                      cudaStream_t s) {
@@ -5605,6 +5652,31 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
         default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
     }
     check("iq_mmvq");
+}
+
+bool iq_q4i_mmvq_subw_group(int n, const void* const* w, float* const* y, const int* n_out, const float* const* scale, const int* n_scale,
+                            const void* x_q8_1, int n_in, int ncols, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4I_SUBW"); return !(v && v[0] == '0'); }();
+    static const bool grp = [] { const char* v = std::getenv("STRATA_Q4I_GROUP"); return v && v[0] == '1'; }();   // opt-in: measured no gain
+    if (!on || !grp || g_old_kernels || n < 1 || n > 3 || ncols < 1 || ncols > 8 || n_in % Fmt<99>::qk != 0) return false;
+    if (std::getenv("STRATA_Q4I_DENSE_SUBW") && std::getenv("STRATA_Q4I_DENSE_SUBW")[0] == '0') return false;
+    Q4iGroup g{};
+    for (int m = 0; m < n; ++m) {
+        if (n_out[m] <= 0 || w[m] == nullptr) return false;
+        g.w[m] = (const uint8_t*) w[m]; g.y[m] = y[m]; g.sc[m] = scale[m]; g.nsc[m] = n_scale[m]; g.n_out[m] = n_out[m];
+    }
+    const size_t rb = iq_row_bytes(99, n_in);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    cudaStream_t s = (cudaStream_t) stream;
+    switch ((n_in / Fmt<99>::qk) * Fmt<99>::ipb) {
+        case 16: q4i_subw_group_launch<16, 8>(g, n, rb, X, n_in, ncols, s); break;
+        case 32: q4i_subw_group_launch<32, 16>(g, n, rb, X, n_in, ncols, s); break;
+        case 64: q4i_subw_group_launch<64, 16>(g, n, rb, X, n_in, ncols, s); break;
+        case 128: q4i_subw_group_launch<128, 32>(g, n, rb, X, n_in, ncols, s); break;
+        default: return false;
+    }
+    check("iq_q4i_mmvq_subw_group");
+    return true;
 }
 
 bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const float* scale, int n_scale, void* stream) {

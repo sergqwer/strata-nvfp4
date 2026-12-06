@@ -1934,7 +1934,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
-                if (side_proj && !mid_on) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                // decode round 3 (STRATA_GDN_QZ_GROUP=1 with STRATA_Q4I_GROUP=1, opt-in): Q4I qkv and z in one launch on cs
+                // instead of z on its own branch; the same bits, but -3% tok/s at T = 3..8 (z beside the conv was better)
+                static const bool qz_grp_on = [] { const char* v = std::getenv("STRATA_GDN_QZ_GROUP"); return v && v[0] == '1'; }();
+                bool qz_grp = false;
+                if (side_proj && !mid_on && qz_grp_on && wqkv->native_type == 99 && wg->native_type == 99 &&
+                    !(g_mmvq_il() && (strata::kernels::native_mmvq_il_supported(99, n, (int) C) ||
+                                      strata::kernels::native_mmvq_il_supported(99, n, (int) ZV)))) {
+                    const void* gw[2] = {wqkv->native_data, wg->native_data};
+                    float* gy[2] = {qkv + (size_t) tb * C, z_ + (size_t) tb * ZV};
+                    const int go[2] = {(int) C, (int) ZV};
+                    qz_grp = strata::kernels::native_q4i_mmvq_group(2, gw, gy, go, xq_, (int) N, n, cs);
+                }
+                if (side_proj && !mid_on && !qz_grp) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
                     // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
@@ -2041,7 +2053,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 4, grp);
                 if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 stamp(l, 5, grp);
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (side_proj && !qz_grp && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the gate projection's branch could not join";
                     return false;
                 }
@@ -2344,6 +2356,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     float* gy[2] = {kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD};
                     const int go[2] = {(int) (NKV * HD), (int) (NKV * HD)};
                     kv_done = native_q8_0_mmvq_group(2, gw, gy, go, xq_, (int) N, n, cs);
+                }
+                // decode round 3 (STRATA_Q4I_GROUP=1, opt-in): Q4I k and v in one launch (nsys T = 8: two 32-block launches
+                // one after the other ahead of the attention); the same bits, measured +0.0..0.4% (noise)
+                if (!q_done && !kv_done && wk->native_type == 99 && wv->native_type == 99 &&
+                    !(g_mmvq_il() && strata::kernels::native_mmvq_il_supported(99, n, (int) (NKV * HD)))) {
+                    const void* gw[2] = {wk->native_data, wv->native_data};
+                    float* gy[2] = {kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD};
+                    const int go[2] = {(int) (NKV * HD), (int) (NKV * HD)};
+                    kv_done = strata::kernels::native_q4i_mmvq_group(2, gw, gy, go, xq_, (int) N, n, cs);
                 }
                 if (!q_done && !kv_done) {
                     mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
