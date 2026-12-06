@@ -32,6 +32,12 @@ bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int
 bool iq_q4i_mmvq_subw_group(int n, const void* const* w, float* const* y, const int* n_out, const float* const* scale, const int* n_scale,
                             const void* x_q8_1, int n_in, int ncols, void* stream);
 
+/// Bench hook: the dense SUBW launch shape (0..3, -1 = STRATA_Q4I_SUBW_VAR).
+void iq_q4i_set_subw_variant(int v);
+/// Two same-shape Q4I matrices on the same activations in one launch, each output iq_q4i_mmvq_subw's bit for bit.
+bool iq_q4i_mmvq_subw_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out, int ncols,
+                           const float* s1, int n1, const float* s2, int n2, void* stream);
+
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32; fp16 times `*scale` when given (device:
 /// an NVFP4 expert's s_down, read by the kernel itself so the source may be released right after it).
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale = nullptr);

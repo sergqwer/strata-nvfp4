@@ -165,17 +165,20 @@ __global__ void __launch_bounds__(TQN * 16, TQN > 8 ? 1 : 2) tile_attn_i8m_kerne
     const int dbg = g_i8m_dbg;
     auto issue = [&](int c, int kb) {
         if (dbg & 4) { cp_commit(); return; }
+        // each lane finds the row of chunk cell `lane` once (page table read, division); the pieces take it by shuffle
+        // (the per-piece row_of was ~20% of the kernel's stall samples: 9 calls a thread a chunk, 16x redundant)
+        const long long r_lane = row_of(c, lane);
 #pragma unroll
         for (int i = 0; i < 1024 / NT; ++i) {
             const int idx = t + NT * i, kv = idx >> 9, cc = (idx >> 4) & 31, pc = idx & 15;
-            const long long r = row_of(c, cc);
+            const long long r = __shfl_sync(0xffffffffu, r_lane, cc);
             const size_t off = r >= 0 ? (size_t) r * HD + pc * 16 : 0;
             int8_t* dst = (kv == 0 ? &S.rk[kb][cc][0] : &S.rv[cc][0]) + ((pc ^ (cc & 15)) << 4);
             cp16(dst, (kv == 0 ? p.k_q : p.v_q) + off, r >= 0);
         }
         if (t < 64) {
             const int kv = t >> 5, cc = t & 31;
-            const long long r = row_of(c, cc);
+            const long long r = r_lane;   // (cc == lane)
             const size_t off = r >= 0 ? (size_t) r * (HD / KV_Q8_GROUP) : 0;
             cp8(kv == 0 ? &S.rks[kb][cc][0] : &S.rvs[cc][0], (kv == 0 ? p.k_scale : p.v_scale) + off, r >= 0);
         }

@@ -8447,7 +8447,10 @@ int main(int argc, char** argv) {
     auto batch_max_t = [&]() -> int {
         // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
         // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
-        if (batch_mtp && !piped_mtp) return (int) strata::kernels::kVerifyNarrowT;
+        // (this fork: a wide build's --batch-mtp windows take every row, the slots' drafts run per slot on 2 rows each;
+        // opt-in STRATA_BATCH_WIDE=1)
+        static const bool batch_wide = [] { const char* v = std::getenv("STRATA_BATCH_WIDE"); return v != nullptr && v[0] == '1'; }();
+        if (batch_mtp && !piped_mtp) return batch_wide ? (int) strata::kernels::kVerifyMaxT : (int) strata::kernels::kVerifyNarrowT;
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, (o.batch / o.batch_groups) * (1 + pm_drafts)) : 0;
@@ -10022,6 +10025,15 @@ int main(int argc, char** argv) {
                     o.prefill_auto = false;
                 }
             }
+        }
+        // bat3: --no-prefill-borrow given (or implied by the batch's concurrent read) skipped the rule above, which left the elastic K/V
+        // without its free-VRAM budget: every slot's growth took expert cache slots (8 x 8K: 3 x 48 experts evicted, those computed on
+        // the host path - a speed loss and a different arithmetic from the slot run alone).  The same budget here.
+        if (kShapeBuild && kvg_keep_mib < 0 && o.no_prefill_borrow && o.prefill_chunk > 0 && !multi_gpu && stages.empty()) {
+            constexpr int64_t kKeepMib = 3072;
+            kvg_keep_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64 + kKeepMib;
+            std::fprintf(stderr, "strata generate: --no-prefill-borrow: the elastic K/V grows into free VRAM beyond %lld MiB before it takes "
+                                 "expert cache slots\n", (long long) kvg_keep_mib);
         }
 #endif
     }
@@ -18062,7 +18074,10 @@ int main(int argc, char** argv) {
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
             // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
-            const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
+            // this fork: a wide build (STRATA_WINDOW_MAX_T 16) lets the drafting slots fill all its rows, so 8 slots still
+            // draft (opt-in STRATA_BATCH_WIDE=1: at c=8 it lost 11%, the window cost grows with its rows).  The 8-row build is unchanged.
+            static const bool batch_wide = [] { const char* v = std::getenv("STRATA_BATCH_WIDE"); return v != nullptr && v[0] == '1'; }();
+            const int win_cap = batch_mtp && !batch_wide ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
@@ -18246,6 +18261,25 @@ int main(int argc, char** argv) {
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
+            // Diagnostics (this fork): STRATA_BATCH_DUMP=<prefix> writes each slot's first-row logits of its first
+            // STRATA_BATCH_DUMP_N (default 24) reply tokens to <prefix>.<prompt hash>.<produced>, so one prompt's windows can be
+            // compared between runs (alone vs together) whatever slot it ran in
+            {
+                static const char* bd = std::getenv("STRATA_BATCH_DUMP");
+                static const int bd_n = [] { const char* v = std::getenv("STRATA_BATCH_DUMP_N"); return v ? std::atoi(v) : 24; }();
+                for (int a = 0; bd != nullptr && a < A; ++a) {
+                    const BSlot& sl = bs[(size_t) active[a]];
+                    if (sl.produced >= bd_n) continue;
+                    uint64_t h = 1469598103934665603ull;
+                    for (size_t j = 0; j < sl.ids.size() && j < 256; ++j)   // (the prompt's first 256 tokens name it)
+                        h = (h ^ (uint64_t) (uint32_t) sl.ids[j]) * 1099511628211ull;
+                    std::vector<float> row((size_t) ver.vocab());
+                    char path[1024];
+                    std::snprintf(path, sizeof path, "%s.%016llx.s%d.%03lld", bd, (unsigned long long) h, active[a], (long long) sl.produced);
+                    std::FILE* f = ver.copy_logits(first[a], row.data()) ? std::fopen(path, "wb") : nullptr;
+                    if (f) { std::fwrite(row.data(), sizeof(float), row.size(), f); std::fclose(f); }
+                }
+            }
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
@@ -21509,6 +21543,7 @@ int main(int argc, char** argv) {
                 // first (bounded by the slot's context); if one cannot, the read is serial as before.
                 auto conc_kvg_ready = [&]() -> bool {
                     if (!kvg.on) return true;
+                    if (const char* ct = std::getenv("STRATA_CONC_TEST"); ct != nullptr && ct[0] == '2') return true;   // (diagnostic: no pre-grow, windows paused)
                     if (!batch_kv_elastic) return true;
                     for (int b = 0; b < (int) bs.size(); ++b) {
                         const BSlot& sl = bs[(size_t) b];
@@ -21548,9 +21583,19 @@ int main(int argc, char** argv) {
                     bool step_ok = true;
                     int64_t windows0 = bt_windows;
                     const auto tc = Clock::now();
+                    // STRATA_CONC_TEST=1 (diagnostic): the concurrent path with no window beside the read (the slots wait)
+                    static const bool conc_test_paused = [] { const char* v = std::getenv("STRATA_CONC_TEST"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
                     while (!done.load(std::memory_order_acquire)) {
-                        if (step_ok && batch_on()) {
+                        if (step_ok && batch_on() && !conc_test_paused) {
                             step_ok = batch_step();
+                            // STRATA_BATCH_CONC_GAP_US (test, default 0): a pause after each window while the prompt is read,
+                            // so the prompt's kernels take more of the GPU (shorter TTFT, slower slots meanwhile)
+                            static const int conc_gap_us = [] { const char* v = std::getenv("STRATA_BATCH_CONC_GAP_US"); return v ? std::max(0, std::atoi(v)) : 0; }();
+                            if (conc_gap_us > 0 && !done.load(std::memory_order_acquire)) {
+                                std::unique_lock<std::mutex> lk(in_mu);
+                                in_cv.wait_for(lk, std::chrono::microseconds(conc_gap_us),
+                                               [&] { return done.load(std::memory_order_acquire); });
+                            }
                         } else {
                             std::unique_lock<std::mutex> lk(in_mu);
                             in_cv.wait_for(lk, std::chrono::milliseconds(2),

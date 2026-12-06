@@ -682,6 +682,10 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(q4i_dense_bench EXCLUDE_FROM_ALL bench/q4i_dense_bench.cpp)   # decode round 6: dense Q4I at the window's shapes (ncu, timing)
     target_include_directories(q4i_dense_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(q4i_dense_bench PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+
+    add_executable(q4i_batch_bench src/kernels/q4i_batch_bench.cpp)   # this fork: c=8 dense Q4I shapes in a graph + the gate/up pair
+    target_include_directories(q4i_batch_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(q4i_batch_bench PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
     add_executable(native_expert_bench src/kernels/native_expert_bench.cpp)
     target_include_directories(native_expert_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
