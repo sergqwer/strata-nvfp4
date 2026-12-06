@@ -5026,6 +5026,19 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // --serve --batch > 1: a prompt is read on a thread of its own beside the decoding slots by default (no slot
+    // stops for an admission: 8 x 8K stall 487 -> 34 ms, TTFT ~8% longer), which needs --no-prefill-borrow (the
+    // prompt takes no cache slots the windows read).  STRATA_BATCH_CONCURRENT_READ=0: the serial read and the
+    // borrow as asked.
+    if (o.serve && o.batch > 1) {
+        const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+        const bool on = v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        if (on && !o.no_prefill_borrow) o.no_prefill_borrow = true;
+        std::fprintf(stderr, "strata serve: --batch %d: %s\n", o.batch,
+                     on ? "prompts are read beside the decoding slots (concurrent read, --no-prefill-borrow; "
+                          "STRATA_BATCH_CONCURRENT_READ=0 turns it off)"
+                        : "prompts are read with the slots paused (STRATA_BATCH_CONCURRENT_READ=0)");
+    }
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
@@ -21428,9 +21441,9 @@ int main(int argc, char** argv) {
                 // stop for an admission.  The prompt writes the main session, the windows the slots' sessions; the prompt
                 // borrows no cache slots (--no-prefill-borrow), so the windows' experts stay where they are.  The same
                 // bytes are computed as in the serial form (a window's rows do not depend on what else is on the GPU).
-                static const bool conc1 = [] {
+                static const bool conc1 = [] {   // (default on: see the --serve --batch rule at start-up)
                     const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
-                    return v != nullptr && std::atoi(v) != 0;
+                    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
                 }();
                 // With the elastic K/V (kvg) the windows must not grow a slot's K/V while the reader runs (a growth
                 // takes cache slots and syncs the device): every decoding slot gets the cells of its whole reply
