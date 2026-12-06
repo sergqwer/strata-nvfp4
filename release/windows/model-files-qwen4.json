@@ -1,0 +1,175 @@
+{
+ "family": "qwen4-geode-q4i",
+ "title": "Qwen4-35B-A3B Geode q4i",
+ "note": "tools/bundle_model.py --write-qwen4 from strata_control/qwen4_geode.py: do not edit by hand",
+ "files": [
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "expert-profile-40x256.bin",
+   "size": 81944,
+   "sha256": "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+   "size": 902822112,
+   "sha256": "fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "mtp/dense.bin",
+   "size": 67713024,
+   "sha256": "1585d34cfbaafbd4998f80c4d1ea3da65994a70ea97c35d5e9c0dd2e84b963c5",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "mtp/dense.txt",
+   "size": 1639,
+   "sha256": "25f1c58d5116948398598440d1e01f6cc779e34caddf68ef936be7f8170a386a",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "mtp/draft_vocab.bin",
+   "size": 235852,
+   "sha256": "25d7fd1670a2e0ec885868d1718d410a3baab03bceeacf0a156cf93ffe4e1ef4",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "mtp/experts.bin",
+   "size": 452988928,
+   "sha256": "a18417f181d3c72a9d07d9296c627a249f0559d63c384174a7111ea5b315b07e",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "mtp/experts.txt",
+   "size": 88,
+   "sha256": "7357e7712837c4f75e24e3aa5778c4dc99f36368a9cd81914bbafcc34f3000ca",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "pack/dense.bin",
+   "size": 809791680,
+   "sha256": "7d76330a81b9409efa8b0d5e668a4ca9c57f489259560c715882fb617c1a858a",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "pack/experts.bin",
+   "size": 18119557120,
+   "sha256": "0232efaced28f8517c21e2bf9fa1a8609517ea5cf0d911499770c522d260a199",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "pack/index.txt",
+   "size": 106543,
+   "sha256": "583b478c297bb952933259558b56d40f8b4cd48d788e95bd30ddf61fde8385fe",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "pack/native_experts.txt",
+   "size": 1325,
+   "sha256": "f28dce966a60c4798a87d6d4d79a839d81fa1d0b558439a3c6c397f48cd9e6af",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "pack/tokenizer/chat_template.jinja",
+   "size": 11373,
+   "sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "pack/tokenizer/merges.txt",
+   "size": 3600844,
+   "sha256": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "pack/tokenizer/token_type.json",
+   "size": 744960,
+   "sha256": "4b6efcb1612066847b5ad7522d44908d311484f022bd521f470daa621c29db36",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "pack/tokenizer/tokenizer.json",
+   "size": 536,
+   "sha256": "3fb7a67360ce4d41c7092eb6411f8f4925bed65ea99cbe57ed19f2ffe4ae7ea5",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "pack/tokenizer/vocab.json",
+   "size": 5737005,
+   "sha256": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "ple-fp8.gguf",
+   "size": 20480459136,
+   "sha256": "4865f3a4cc591a2bbc9522250221aca48eb0cb0cbb0c9e1314617295f317b68b",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "qwen4-geode-q4i-dense.gguf",
+   "size": 2437451680,
+   "sha256": "37183012aeab77c0f71673c17e5cc8a0f0f09688d258589db7664b9f81c73657",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "refusal/refusal.gguf",
+   "size": 164896,
+   "sha256": "ab8919ca0708d7fbbe3baa24ea790ddbf0f2cd5860c8c5b991bc9c215882b39a",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "refusal/refusal.json",
+   "size": 12285,
+   "sha256": "8fc35a11083e02d1a664e0851058dd6da418789fcf747f74b9396654137e108d",
+   "dir": "models/qwen4-geode-q4i"
+  },
+  {
+   "repo": "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata",
+   "revision": "08036c995e44bdced40757994cc8ddf634ad033b",
+   "path": "token-embd-bf16.gguf",
+   "size": 1017119040,
+   "sha256": "95543f691711bd0408ac021eff8a813ff52d416fbe1fe9a2543656fa52357877",
+   "dir": "models/qwen4-geode-q4i"
+  }
+ ]
+}

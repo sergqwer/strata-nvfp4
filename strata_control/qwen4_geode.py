@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 FAMILY = "qwen4-geode-q4i"
 TITLE = "Qwen4-35B-A3B Geode q4i"
 REPO = "Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata"
-REVISION = ""                       # the commit the files were uploaded at (pinned at publish; empty: not published yet)
+REVISION = "08036c995e44bdced40757994cc8ddf634ad033b"                       # the commit the files were uploaded at (pinned at publish; empty: not published yet)
 MODEL_DIR = "models/qwen4-geode-q4i"
 ENGINE = "engine/strata-q4lite.exe"
 MODEL_NAME = "qwen4-35b-a3b-geode-q4i"
