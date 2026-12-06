@@ -246,6 +246,146 @@ PageFiles page_files() {
 bool read_ahead_enabled() { return false; }
 void advise_willneed(const void*, uint64_t) {}
 void advise_willneed(int, uint64_t, uint64_t) {}
+
+namespace {
+uint64_t env_u64(const char* name, uint64_t dflt, uint64_t lo, uint64_t hi) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == 0) return dflt;
+    const long long x = std::atoll(v);
+    return x < (long long) lo ? lo : (uint64_t) x > hi ? hi : (uint64_t) x;
+}
+}  // namespace
+
+bool read_unbuffered(const std::string& path, uint64_t file_off, void* dst, uint64_t bytes, uint64_t need,
+                     std::string& err, uint64_t chunk, int qd, int threads) {
+    constexpr uint64_t kAlign = 4096;
+    if (chunk == 0) chunk = env_u64("STRATA_LOAD_CHUNK_MIB", 8, 1, 64) << 20;
+    if (qd <= 0) qd = (int) env_u64("STRATA_LOAD_QD", 32, 1, 256);
+    if (threads <= 0) threads = (int) env_u64("STRATA_LOAD_THREADS", 8, 1, 64);
+    if (file_off % kAlign || bytes % kAlign || chunk % kAlign || (uintptr_t) dst % kAlign || need > bytes) {
+        err = "read_unbuffered: unaligned request";
+        return false;
+    }
+    const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::vector<wchar_t> w((size_t) (wide > 0 ? wide : 1), L'\0');
+    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), wide);
+    HANDLE h = CreateFileW(w.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = "cannot open " + path + " unbuffered (error " + std::to_string((unsigned long long) GetLastError()) + ")";
+        return false;
+    }
+    LARGE_INTEGER fsz{};
+    GetFileSizeEx(h, &fsz);
+    const uint64_t file_size = (uint64_t) fsz.QuadPart;
+    if (file_off + need > file_size) {
+        CloseHandle(h);
+        err = "read_unbuffered: " + path + " is shorter than the region";
+        return false;
+    }
+    HANDLE port = CreateIoCompletionPort(h, nullptr, 0, (DWORD) threads);
+    if (port == nullptr) {
+        err = "CreateIoCompletionPort failed (error " + std::to_string((unsigned long long) GetLastError()) + ")";
+        CloseHandle(h);
+        return false;
+    }
+    // pieces that start inside the file; one OVERLAPPED each (a few thousand at most)
+    const uint64_t span = std::min<uint64_t>(bytes, (file_size - file_off + kAlign - 1) / kAlign * kAlign);
+    const size_t n = (size_t) ((span + chunk - 1) / chunk);
+    std::vector<OVERLAPPED> ovs(n);
+    std::atomic<size_t> next{0};
+    std::atomic<int64_t> inflight{0};
+    std::atomic<bool> bad{false};
+    std::mutex err_mu;
+    auto fail = [&](const std::string& what) {
+        std::lock_guard<std::mutex> g(err_mu);
+        if (!bad.exchange(true)) err = what;
+    };
+    auto submit = [&]() {
+        if (bad.load()) return;
+        const size_t i = next.fetch_add(1);
+        if (i >= n) return;
+        inflight.fetch_add(1);
+        const uint64_t at = file_off + (uint64_t) i * chunk;
+        const uint64_t len = std::min<uint64_t>(chunk, span - (uint64_t) i * chunk);
+        OVERLAPPED& ov = ovs[i];
+        std::memset(&ov, 0, sizeof ov);
+        ov.Offset = (DWORD) at;
+        ov.OffsetHigh = (DWORD) (at >> 32);
+        if (!ReadFile(h, (uint8_t*) dst + (at - file_off), (DWORD) len, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) {
+            fail("unbuffered read at " + std::to_string((unsigned long long) at) + " failed (error " +
+                 std::to_string((unsigned long long) GetLastError()) + ")");
+            inflight.fetch_sub(1);   // no completion comes for it
+        }
+    };
+    // each thread issues its share, then reaps a completion and issues the next piece; a thread leaves once nothing
+    // is left to issue (or a read failed) and nothing is in flight - a thread that issued a read stays until it lands
+    auto worker = [&](int share) {
+        for (int k = 0; k < share; ++k) submit();
+        for (;;) {
+            if ((next.load() >= n || bad.load()) && inflight.load() == 0) break;
+            DWORD got = 0;
+            ULONG_PTR key = 0;
+            OVERLAPPED* ov = nullptr;
+            const BOOL ok = GetQueuedCompletionStatus(port, &got, &key, &ov, 20);
+            if (ov == nullptr) continue;   // timeout
+            const size_t i = (size_t) (ov - ovs.data());
+            const uint64_t at = (uint64_t) i * chunk;   // relative to file_off
+            const uint64_t want = need > at ? std::min<uint64_t>(chunk, need - at) : 0;
+            if ((!ok && GetLastError() != ERROR_HANDLE_EOF) || (uint64_t) got < want)
+                fail("short unbuffered read at " + std::to_string((unsigned long long) (file_off + at)) + ": " +
+                     std::to_string((unsigned long long) got) + " of " + std::to_string((unsigned long long) want) + " B");
+            inflight.fetch_sub(1);
+            submit();
+        }
+    };
+    std::vector<std::thread> pool;
+    const int share = (qd + threads - 1) / threads;
+    for (int t = 1; t < threads; ++t) pool.emplace_back(worker, share);
+    worker(share);
+    for (auto& t : pool) t.join();
+    CloseHandle(port);
+    CloseHandle(h);
+    return !bad.load();
+}
+
+void* alloc_resident(uint64_t& bytes, bool& large, std::string& note) {
+    large = false;
+    if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr) {
+        HANDLE tok = nullptr;   // the privilege must be ENABLED in the process token, as for the expert arena (pinned.cu)
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount = 1;
+            if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                (void) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+            }
+            CloseHandle(tok);
+        }
+        const SIZE_T lp = GetLargePageMinimum();
+        if (lp > 0) {
+            const uint64_t lb = (bytes + lp - 1) / lp * lp;
+            if (void* p = VirtualAlloc(nullptr, (SIZE_T) lb, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE)) {
+                bytes = lb;
+                large = true;
+                note = "large pages";
+                return p;
+            }
+            note = "large pages refused (error " + std::to_string((unsigned long long) GetLastError()) + "), 4 KiB pages";
+        }
+    } else {
+        note = "4 KiB pages (STRATA_NO_LARGEPAGES)";
+    }
+    bytes = (bytes + 4095) / 4096 * 4096;
+    void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (p == nullptr) note += "; VirtualAlloc failed (error " + std::to_string((unsigned long long) GetLastError()) + ")";
+    else if (note.empty()) note = "4 KiB pages";
+    return p;
+}
+
+void free_resident(void* p) {
+    if (p != nullptr) VirtualFree(p, 0, MEM_RELEASE);
+}
 #else
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;

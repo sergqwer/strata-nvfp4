@@ -31,6 +31,21 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
 
+/// Fast bulk load (Windows): read [file_off, file_off + bytes) of `path` into `dst` with unbuffered overlapped reads
+/// (FILE_FLAG_NO_BUFFERING, one completion port, `threads` threads keeping `qd` requests of `chunk` bytes in flight).
+/// `file_off`, `dst`, `bytes` and `chunk` must be 4 KiB multiples; the window may run past the end of the file (the
+/// tail is left as it was) - only the bytes before `file_off + need` must arrive.  The file must not be mapped by this
+/// process meanwhile (NTFS serializes unbuffered reads of a mapped file).  0 for `chunk`/`qd`/`threads` = the defaults
+/// (8 MiB, 32, 8; STRATA_LOAD_CHUNK_MIB / STRATA_LOAD_QD / STRATA_LOAD_THREADS).  False elsewhere than Windows.
+bool read_unbuffered(const std::string& path, uint64_t file_off, void* dst, uint64_t bytes, uint64_t need,
+                     std::string& err, uint64_t chunk = 0, int qd = 0, int threads = 0);
+
+/// Anonymous memory for a resident copy of a file region (Windows): large pages when SeLockMemoryPrivilege can be
+/// enabled (never pageable, no VirtualLock needed; STRATA_NO_LARGEPAGES skips them), else 4 KiB pages.  `large` says
+/// which; `bytes` is rounded up to what was allocated.  nullptr when even the 4 KiB allocation failed (commit limit).
+void* alloc_resident(uint64_t& bytes, bool& large, std::string& note);
+void free_resident(void* p);
+
 /// #243, Windows: the GPU's shared (non-local) memory budget and this process's use of it, from DXGI
 /// (IDXGIAdapter3::QueryVideoMemoryInfo, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) for the adapter whose LUID is the
 /// 8 bytes at `luid` (cudaDeviceProp::luid).  Page-locked host memory the GPU maps is charged there.  False (and
