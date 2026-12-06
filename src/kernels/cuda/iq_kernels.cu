@@ -10,6 +10,7 @@
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/emulate.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
@@ -5689,10 +5690,39 @@ bool iq_q4i_mmvq_subw(const void* w, const void* x_q8_1, float* y, int n_in, int
     cudaStream_t s = (cudaStream_t) stream;
     const int K = (n_in / Fmt<99>::qk) * Fmt<99>::ipb;
     if (n_in % Fmt<99>::qk != 0) return false;
+    // decode round 6 (STRATA_Q4I_WIDE, default 1; =0 off): a launch with fewer blocks than the card has SMs - or fewer than twice
+    // as many at 1..4 columns - takes 2x the lanes a row (up to K and 32): more warps in flight.  row_dot_subw folds a lane's
+    // calls by the warp butterfly's steps, so the sums are bitwise the same at any LANES.  ncu (Qwen4 512 x 2048, T = 8): 32
+    // blocks, 16% occupancy, 83% long scoreboard; bench (q4i_dense_bench, 5090): 512 x 2048 T1/4/8 2.39/4.37/6.50 ->
+    // 1.59/2.90/4.35 us, 2048 x 512 T4/8 2.65/3.92 -> 2.06/2.89, 4096 x 2048 T1/4 4.01/5.63 -> 3.33/4.87; qkv's 512 blocks and
+    // z at 5..8 columns lose with it (not taken)
+    static const bool wide = [] { const char* v = std::getenv("STRATA_Q4I_WIDE"); return !(v && v[0] == '0'); }();
+    static int sms_dev[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); dev = -1; }
+    if (dev >= 0 && dev < 64 && sms_dev[dev] == 0) {
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { cudaGetLastError(); v = 1 << 20; }
+        sms_dev[dev] = strata::sms_of(v);   // STRATA_EMULATE_SMS (tests)
+    }
+    const int sms = dev >= 0 && dev < 64 ? sms_dev[dev] : 1 << 20;
+    auto few = [&](int lanes) {
+        const int blocks = (n_out + 256 / lanes - 1) / (256 / lanes);
+        return wide && (blocks < sms || (ncols <= 4 && blocks < 2 * sms));
+    };
     switch (K) {
-        case 16: q4i_subw_launch<16, 8>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;    // n_in 512
-        case 32: q4i_subw_launch<32, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;   // 1024
-        case 64: q4i_subw_launch<64, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;   // 2048
+        case 16:   // n_in 512
+            if (few(8)) q4i_subw_launch<16, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s);   // (LANES <= K)
+            else q4i_subw_launch<16, 8>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s);
+            break;
+        case 32:   // 1024
+            if (few(16)) q4i_subw_launch<32, 32>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s);
+            else q4i_subw_launch<32, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s);
+            break;
+        case 64:   // 2048
+            if (few(16)) q4i_subw_launch<64, 32>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s);
+            else q4i_subw_launch<64, 16>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s);
+            break;
         case 128: q4i_subw_launch<128, 32>(W, rb, X, y, n_in, n_out, ncols, scale, n_scale, s); break;  // 4096
         default: return false;
     }

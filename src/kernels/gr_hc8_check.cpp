@@ -499,7 +499,28 @@ int main(int argc, char** argv) {
         if (arm == 0) for (double x : e) worst_hc8 = std::max(worst_hc8, x);
     }
     ++cases;
+    // GR_HC8_NOQF=1: the hash and --bench without the q8_1 image of mixed (as the engine's verify reads: STRATA_QFUSE is opt-in)
+    const bool noqf = std::getenv("GR_HC8_NOQF") != nullptr;
     if (!(worst_hc8 < 1e-4)) { ++bad; std::printf("  FAIL hc8 vs fp64: %.2e\n", worst_hc8); }
+    {   // decode round 6: one FNV hash of every output of hc8 reads at T = 1..8 (pending write + inject): kernel variants
+        // (STRATA_HC8_DOWN, STRATA_HC8_UP) compared run against run, bit for bit
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](const void* p, size_t n) { const uint8_t* b = (const uint8_t*) p; for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull; };
+        for (int T = 1; T <= MAXT; ++T) {
+            std::vector<Tok*> tp;
+            for (int k = 0; k < T; ++k) tp.push_back(&tok[(size_t) k]);
+            const auto a = args_for(w0, tp, true, true, true, noqf ? nullptr : qcnt);
+            for (auto* x : tp) clear(*x, st);
+            fused_gr_read_multi(a.data(), T, xn, st);
+            ck(cudaStreamSynchronize(st), "hash");
+            for (auto* x : tp) {
+                const Out o = snap(*x, !noqf);
+                mix(o.R_out.data(), o.R_out.size() * 4); mix(o.rs.data(), o.rs.size() * 4); mix(o.lo.data(), o.lo.size() * 4);
+                mix(o.inj.data(), o.inj.size() * 4); mix(o.mixed.data(), o.mixed.size() * 4); mix(o.xq.data(), o.xq.size());
+            }
+        }
+        std::printf("  hc8 output hash (T 1..8): %016llx\n", (unsigned long long) h);
+    }
     if (bench) {
         std::vector<WSet> sets;
         sets.push_back(w0);
@@ -516,7 +537,7 @@ int main(int argc, char** argv) {
                 for (int s = 0; s < NSETS; ++s) {
                     std::vector<Tok*> tp;
                     for (int k = 0; k < T; ++k) tp.push_back(&tok[(size_t) k]);
-                    const auto a = args_for(sets[(size_t) s], tp, true, true, v >= 1, v >= 1 ? qcnt : nullptr);
+                    const auto a = args_for(sets[(size_t) s], tp, true, true, v >= 1, v >= 1 && !noqf ? qcnt : nullptr);
                     fused_gr_read_multi(a.data(), T, xn, st);
                 }
                 ck(cudaStreamEndCapture(st, &g), "bench capture end");
