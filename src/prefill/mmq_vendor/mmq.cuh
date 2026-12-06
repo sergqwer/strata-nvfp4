@@ -991,8 +991,19 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     int * ycur = tile_y;      // the tile vec_dot reads next (two pointers swapped, no indexed array: no stack)
     int * ynext = tile_y_b;
     if (kb0_start < kb0_stop) y_issue(ycur, y_src(kb0_start, 0));
+#ifdef STRATA_MMQ_XPREF
+    // the weight tile's global loads one iteration ahead, in registers (strata_xpref_nvfp4)
+    strata_xpref_nvfp4<type, J, fallback> xpf;
+    if (kb0_start < kb0_stop) xpf.fetch(x, offset_x + kb0_start, tile_x_max_i, stride_row_x);
+#endif // STRATA_MMQ_XPREF
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+#ifdef STRATA_MMQ_XPREF
+        static_assert(type == GGML_TYPE_NVFP4, "STRATA_MMQ_XPREF: the NVFP4-block instance only");
+        xpf.store(tile_x);
+        if (kb0 + blocks_per_iter < kb0_stop) xpf.fetch(x, offset_x + kb0 + blocks_per_iter, tile_x_max_i, stride_row_x);
+#else
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+#endif // STRATA_MMQ_XPREF
 #pragma unroll
         for (int p = 0; p < nph; ++p) {
             if (!live(kb0, p)) continue;
