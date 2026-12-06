@@ -3,6 +3,7 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/dispatch_stats.hpp"
+#include <vector>
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
@@ -3062,9 +3063,19 @@ __global__ void __launch_bounds__(NT) block_topk_sample_kernel(const float* __re
     const int ns = (int) ((nb + TS_STRIDE - 1) / TS_STRIDE);
     if (ns > TS_CAP) { if (t == 0) g_tk_fail[qi] = 1; return; }
     // 1. the bound: the KS-th largest of every 32nd block's key (a block without cells counts as the smallest key)
-    for (int i = t; i < ns; i += NT) {
-        const int64_t b = (int64_t) i * TS_STRIDE;
-        s_key[i] = weight(b) ? order_key(sc[b]) : 0u;
+    // (8 loads in flight a thread: one at a time this strided read was ~13% of the kernel's stall samples at 512K)
+    for (int i0 = 0; i0 < ns; i0 += 8 * NT) {
+        float v[8];
+#pragma unroll
+        for (int u2 = 0; u2 < 8; ++u2) {
+            const int i = i0 + u2 * NT + t;
+            v[u2] = i < ns ? sc[(int64_t) i * TS_STRIDE] : 0.0f;
+        }
+#pragma unroll
+        for (int u2 = 0; u2 < 8; ++u2) {
+            const int i = i0 + u2 * NT + t;
+            if (i < ns) s_key[i] = weight((int64_t) i * TS_STRIDE) ? order_key(v[u2]) : 0u;
+        }
     }
     const int ks_want = (int) (2 * ((width + R * TS_STRIDE - 1) / (R * TS_STRIDE)) + 16);
     int need = ks_want < ns ? ks_want : ns;
@@ -3232,8 +3243,33 @@ bool topk_sample_on() {
 }
 #endif
 
+// STRATA_TK_DUMP=<file> STRATA_TK_DUMP_CALL=<n>: the n-th call's inputs (header, shapes, scores, steps) written to <file> for
+// bench/qsa_topk_bench.cpp (ncu outside the engine); off by default
+static void tk_dump(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s,
+                    void* stream, int64_t active_blocks) {
+    static const char* path = std::getenv("STRATA_TK_DUMP");
+    static const long at = [] { const char* v = std::getenv("STRATA_TK_DUMP_CALL"); return v ? std::atol(v) : 0L; }();
+    static long calls = 0;
+    if (path == nullptr || calls++ != at) return;
+    cudaStreamSynchronize((cudaStream_t) stream);
+    FILE* f = std::fopen(path, "wb");
+    if (f == nullptr) return;
+    const int64_t hdr[4] = {nq, max_blocks, cap, active_blocks};
+    std::fwrite(hdr, sizeof hdr, 1, f);
+    std::fwrite(&s, sizeof s, 1, f);
+    std::vector<char> h((size_t) nq * max_blocks * 4);
+    cudaMemcpy(h.data(), scores, h.size(), cudaMemcpyDeviceToHost);
+    std::fwrite(h.data(), 1, h.size(), f);
+    h.resize((size_t) nq * kStepCount * 4);
+    cudaMemcpy(h.data(), steps, h.size(), cudaMemcpyDeviceToHost);
+    std::fwrite(h.data(), 1, h.size(), f);
+    std::fclose(f);
+    std::fprintf(stderr, "qsa_block_topk: call %ld dumped to %s (nq %lld, max_blocks %lld, active %lld)\n", at, path, (long long) nq,
+                 (long long) max_blocks, (long long) active_blocks);
+}
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
+    tk_dump(scores, steps, nq, max_blocks, cap, s, stream, active_blocks);
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
