@@ -26,10 +26,22 @@ namespace strata::kernels {
 /// The table of the CURRENT device (a layer split sets one per device; null = the identity).
 void mrope_table_set(const int32_t* device_table);
 const int32_t* mrope_table();
-/// --batch with pictures: the table a prompt read uses on THIS thread instead (nullptr: the device's table again).  The batch
-/// windows' graphs keep the device table, which stays the identity; the prompt of a picture request is read with its own
-/// positions shifted so that its decode cells are the identity too (generate.cpp, GENI).
+/// One GPU, pictures: the table a prompt read uses on THIS thread instead (nullptr: the device's table again).  The
+/// windows' graphs keep the device table, which stays null (the identity); the prompt of a picture request is read with
+/// its own, the reference's positions (generate.cpp, GENI).  A window has no table: the cells it reads lie after the
+/// pictures before them, where every cell is `cell - offset` (SessionState::rope_off), which it subtracts itself.
 void mrope_prompt_table_set(const int32_t* device_table);
+/// The table mrope_prompt_table_set put on this thread (nullptr: none).
+const int32_t* mrope_prompt_table();
+/// While one lives this thread has no prompt table.  A CUDA graph keeps the table pointer it was captured with, and
+/// the prompt's table is one request's: whatever captures a graph that outlives the request does it under this.
+struct MropePromptTableOff {
+    const int32_t* keep;
+    MropePromptTableOff() : keep(mrope_prompt_table()) { mrope_prompt_table_set(nullptr); }
+    ~MropePromptTableOff() { mrope_prompt_table_set(keep); }
+    MropePromptTableOff(const MropePromptTableOff&) = delete;
+    MropePromptTableOff& operator=(const MropePromptTableOff&) = delete;
+};
 
 /// #280 (upstream: opt-in, STRATA_ROPE_TABLE=1; on by default in this fork, =0 off): the rotation angles, 32 pairs of a 64-wide rotary slice, from the session's
 /// float64 table (build_rope_table, [max_pos][32] cos and sin in VRAM, the rope scaling inside) of the CURRENT

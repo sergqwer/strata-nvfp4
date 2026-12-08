@@ -247,6 +247,7 @@ struct QsaState {
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
     int32_t* idx_block_pos = nullptr;
+    int32_t* idx_rope_off = nullptr; ///< the session's rope_off_dev (one for all its layers; SessionState::rope_off)
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it

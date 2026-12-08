@@ -2637,7 +2637,16 @@ private:
 // A checkpoint is only valid while the positional cells below it still hold ITS tokens, so the serve loop keeps
 // just the checkpoints that are prefixes of the tokens the session holds now.
 using ImgKey = strata::core::ConversationImageKey;
-/// --batch with pictures: a picture prompt's positions shifted to make its decode cells the identity (GENI); =0 turns it off
+/// --batch: a slot that served a conversation with pictures stays a cache as a text one does - it keeps the pictures' keys
+/// beside its tokens (BSlot::imgs) and is matched on both, as the main session and the checkpoints are.  =0: such a slot is
+/// not kept (as before: a picture conversation then continues from the main session only, i.e. only when no other request
+/// came between two of its turns)
+static bool slot_img_cache_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_SLOT_IMG_CACHE"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+/// One GPU with pictures: no device position table - a picture prompt is read with a table of its own and the windows
+/// subtract the session's rotary offset (GENI); =0: the one shared device table instead (right without --batch only)
 static bool mrope_batch_shift_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_MROPE_BATCH_SHIFT"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
@@ -6615,7 +6624,8 @@ int main(int argc, char** argv) {
     // One GPU (this fork): NO device table - every kernel runs with the identity exactly as without --vision (no VRAM, the
     // same graphs, the same bits for text).  A picture request's prompt is read with a table of its own, its cells only,
     // allocated for that request and freed at the next text request (mrope_prompt_table_set around the read, this thread),
-    // its positions shifted so that its decode cells are the identity as well (GENI below).  A layer split, or
+    // with the reference's positions; a window - it reads only cells after the pictures before them - takes the cells the
+    // pictures saved off the cell index instead (SessionState::rope_off, GENI below).  A layer split, or
     // STRATA_MROPE_BATCH_SHIFT=0 (a diagnostic), keeps the one shared table of every device as before.
     const bool mrope_own = o.vision && split_devs.empty() && mrope_batch_shift_env();
     if (o.vision && !mrope_own) {
@@ -17751,7 +17761,8 @@ int main(int argc, char** argv) {
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
-            bool img = false;              ///< the conversation has pictures (never reused from the slot)
+            bool img = false;              ///< the conversation has pictures (STRATA_SLOT_IMG_CACHE=0: never reused from the slot)
+            std::vector<ImgKey> imgs;      ///< their keys, matched with `ids` (the slot's rotary offset: its session's rope_off)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -17936,6 +17947,13 @@ int main(int argc, char** argv) {
             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
             return true;
         };
+        // a slot's windows take the rotary offset of the conversation it holds off their cells (0: text), its drafter too
+        auto slot_rope_off = [&](int b, int32_t off) -> bool {
+            for (size_t k = 0; k < bslot_ss.size(); ++k)
+                if (!strata::core::session_set_rope_off(*bslot_ss[k][(size_t) b], k == 0 ? off : 0)) return false;
+            if ((size_t) b < slot_mtp.size() && slot_mtp[(size_t) b]) slot_mtp[(size_t) b]->set_rope_positions(nullptr, 0, off);
+            return true;
+        };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             const int64_t upto = (int64_t) ids.size();
 #if defined(STRATA_GPU_METAL)
@@ -17986,6 +18004,8 @@ int main(int argc, char** argv) {
                     return false;
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
+            // the conversation's pictures: the slot's windows go on at the positions the main session's would
+            if (!slot_rope_off(b, ss.rope_off)) { e = "batch admission: the slot's rotary offset could not be set"; return false; }
             return true;
         };
         // slot b's sessions -> the main ones (the reverse of copy_to_slot): a request that continues the
@@ -18638,7 +18658,7 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && (!sl.img || slot_img_cache_env()) && !sl.tainted;
                         break;
                     }
                     sl.x = y;
@@ -18970,7 +18990,7 @@ int main(int argc, char** argv) {
                         sl.draft_ready = false;
                         // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                         // (pmtp_settle, before anything reads the slot's sessions)
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && (!sl.img || slot_img_cache_env()) && !sl.tainted;
                         break;
                     }
                     sl.x = y;
@@ -19117,7 +19137,7 @@ int main(int argc, char** argv) {
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && (!sl.img || slot_img_cache_env()) && !sl.tainted;
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -20010,6 +20030,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             req_imgs.clear();
+            bool req_pos_tab = false;   // one GPU: this request reads its prompt with a position table of its own (pictures)
+            if (use_mtp) mtp.set_rope_positions(nullptr, 0, 0);   // (it held the last request's table, which the lines below rewrite)
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             // one GPU: the picture prompt's own table (mrope_own above)
             const bool mrope_pf_on = mrope_own && stages.empty();
@@ -20089,16 +20111,11 @@ int main(int argc, char** argv) {
                     if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
-                    // --batch: every position + (n - p), the same for t, h and w (RoPE sees only differences, so the attention is
-                    // the same): the cells from n on are then the identity, which is what the slots' windows read.  The shift
-                    // is a property of the picture set; the conversation cache matches it with a key at cell 0, so a prefix
-                    // read with another shift (a text-only one: none) is never reused for this prompt.
-                    if (ve.empty() && mrope_pf_on && n > p) {
-                        const int32_t sh = (int32_t) (n - p);
-                        for (size_t q = 0; q < mrope_host.size(); ++q) mrope_host[q] += sh;
-                        const int64_t shv = sh;
-                        req_imgs.insert(req_imgs.begin(), ImgKey{0, fnv1a(&shv, sizeof shv, 0x6d726f70655f7368ull)});
-                    }
+                    // One GPU: these are the reference's positions and nothing is shifted, so a prefix keeps its positions
+                    // whatever comes after it - a prompt that adds a picture continues from the cached one, and so does a
+                    // text conversation that gets its first.  The cells after the last picture are at `cell - (n - p)`: a
+                    // window has no table and subtracts that itself (main_rope_off below, the slot's at its admission).
+                    req_pos_tab = ve.empty() && mrope_pf_on;
                 }
                 tr("positions built", (long long) img_rows.size());
                 cudaDeviceSynchronize();
@@ -20144,6 +20161,18 @@ int main(int argc, char** argv) {
                 mrope_identity = !geni;
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
+            // What a window that starts at `cell` takes off its cell indices: the cells the pictures before it saved,
+            // cell - t(cell) - one number for a part with no picture row in it, and for every cell from n on.  The
+            // drafter gets the table itself (it writes K/V for prompt cells too).  0 and no table for a text request.
+            auto main_rope_off = [&](int64_t cell) -> bool {
+                const int64_t tab_cells = req_pos_tab ? (int64_t) (mrope_host.size() / 3) : 0;
+                auto at = [&](int64_t c) -> int32_t {
+                    c = std::min<int64_t>(c, tab_cells - 1);
+                    return c < 0 ? 0 : (int32_t) c - mrope_host[(size_t) c * 3];
+                };
+                if (use_mtp) mtp.set_rope_positions(tab_cells > 0 ? mrope_host.data() : nullptr, tab_cells, at(n));
+                return strata::core::session_set_rope_off(ss, at(cell));
+            };
             if (n + max_new + 8 > o.max_context) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
                             (long long) max_new, (long long) o.max_context);
@@ -20360,7 +20389,7 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_imgs.empty())
+            if (o.prompt_cache > 0 && (req_imgs.empty() || slot_img_cache_env()))
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
                     const bool idle_source = !sl.active && sl.cached;
@@ -20369,7 +20398,7 @@ int main(int argc, char** argv) {
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
                     if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
-                    if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
+                    if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, sl.imgs)) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
                         slot_ck = nullptr;
@@ -20691,11 +20720,11 @@ int main(int argc, char** argv) {
                     const bool move_cks = slot_ckpt_move_env() && admit_slot == slot_source;
                     const int64_t ck_len = slot_ck != nullptr ? (int64_t) slot_ck->ids.size() : -1;
                     std::vector<ConvCheckpoint>& sc = bs[(size_t) slot_source].checks;
-                    // a shorter checkpoint comes along only when it is a prefix of the tokens copied back (text only):
-                    // its cells are then the ones the main session holds
+                    // a shorter checkpoint comes along only when it is a prefix of what was copied back (its tokens, and
+                    // this prompt's pictures below it): its cells are then the ones the main session holds
                     const std::vector<int32_t> copied_back = slot_ck != nullptr ? slot_ck->ids : bs[(size_t) slot_source].ids;
                     auto prefix_of_copied = [&](const ConvCheckpoint& c) {
-                        return c.imgs.empty() && c.ids.size() <= copied_back.size() &&
+                        return c.imgs == imgs_below(req_imgs, (int64_t) c.ids.size()) && c.ids.size() <= copied_back.size() &&
                                std::equal(c.ids.begin(), c.ids.end(), copied_back.begin());
                     };
                     // the one continued from first, exactly as before this change (its copy is the one the request needs)
@@ -20737,7 +20766,8 @@ int main(int argc, char** argv) {
                     } else {
                         live = bs[(size_t) slot_source].ids;
                     }
-                    live_imgs.clear();
+                    // (the match above: what was copied back has exactly this prompt's pictures below its length)
+                    live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                     resume = slot_tokens;
                     from_live = true;
                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
@@ -21054,6 +21084,11 @@ int main(int argc, char** argv) {
                 part_at.clear();
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
+            if (!main_rope_off(n)) {   // (every restore and zeroing is done: the windows' rotary offset, the drafter's positions)
+                std::printf("ERR the rotary offset of this prompt's pictures could not be set\n");
+                std::fflush(stdout);
+                return 1;
+            }
             std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
             strata::core::progress_at("reading the prompt, from token", read_from);
             std::fflush(stdout);
@@ -21072,12 +21107,21 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: after non-finite logits in a prompt window (#3465): this request reads its "
                                      "whole prompt through the batched path, none of it through the verify windows\n");
             }
+            // One GPU, pictures: a window takes one rotary offset off its cells, and the indexer rotates a block it
+            // completes at the block's FIRST cell.  So the block a window starts in must hold no picture row either:
+            // only the batched path, which has the position table, can finish a block that began in a picture.
+            auto block_has_picture = [&](int64_t a) -> bool {
+                if (!req_pos_tab || sp.embd_rows == nullptr) return false;
+                for (int64_t i = a - a % g.idx_block; i < a; ++i)
+                    if (sp.embd_rows[i] != nullptr) return true;
+                return false;
+            };
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
                 if (no_short || b - a > req_short_read) return false;
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a; i < b; ++i)
                         if (sp.embd_rows[i] != nullptr) return false;
-                return true;
+                return !block_has_picture(a);
             };
             // --pipeline-windows, testing: STRATA_PIPELINE_SWITCH=<file> is read at every request, "pw=<0|1|2>
             // theta=<f> force_miss=<k> short_read=<n>" - an A/B of the pipelined and the serial loops (and forced
@@ -21110,6 +21154,7 @@ int main(int argc, char** argv) {
             // parity's verifier keeps its own window), and stage 1 runs window K once stage 0 is done with it.  Every
             // stage runs the same windows in the same order as read_windows below, so the session ends the same.
             auto read_windows_pl = [&](int64_t a, int64_t b, std::string& e) -> bool {
+                if (!main_rope_off(a)) { e = "the rotary offset of this part could not be set"; return false; }
                 strata::core::progress_at("reading the prompt (pipelined verify windows), from token", a);
                 if (!pl_prepare(e)) return false;
                 for (int par = 0; par < 2; ++par) PV[0][par]->set_head_sampling(false);   // reaches stage 1 (set_next)
@@ -21220,6 +21265,8 @@ int main(int argc, char** argv) {
                 // (STRATA_LOGPOS reads every window's logits: the serial loop)
                 // the pipelined prompt read stays two-stage (three or more stages read serially; only the decode overlaps)
                 if (pipe && n_stages == 2 && pl_pw >= 1 && std::getenv("STRATA_LOGPOS") == nullptr) return read_windows_pl(a, b, e);
+                // pictures: this part's cells lie after some of the prompt's pictures, maybe not all (a short text part before one)
+                if (!main_rope_off(a)) { e = "the rotary offset of this part could not be set"; return false; }
                 strata::core::progress_at("reading the prompt (verify windows), from token", a);   // #217: not "batched"
                 // every token is committed and the picks are discarded: no head sampling (see set_head_sampling)
                 struct NoHeadSampling {
@@ -21826,6 +21873,7 @@ int main(int argc, char** argv) {
                     for (const CoReq* c : used) {
                         BSlot& sl = bs[(size_t) c->slot];
                         sl = BSlot{};
+                        (void) slot_rope_off(c->slot, 0);   // text (pictures are never read together)
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                         sl.cached = true;
                         sl.cvec = want_cvec;
@@ -22675,6 +22723,16 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
+            // (the last prompt token goes through the first window.  No chat template ends a prompt this close to a
+            // picture - an assistant header follows - so this is said, not handled: that one block's key is approximate)
+            if (block_has_picture(n - 1))
+                std::fprintf(stderr, "strata serve: the prompt ends within %d cells of a picture's rows: the indexer key of that "
+                                     "one block is rotated at a text position\n", (int) g.idx_block);
+            if (!main_rope_off(n)) {   // the decode's cells: after every picture of the prompt
+                std::printf("ERR the rotary offset of this prompt's pictures could not be set\n");
+                std::fflush(stdout);
+                return 1;
+            }
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
@@ -24539,6 +24597,7 @@ int main(int argc, char** argv) {
                     sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);   // the thinking budget goes on in the slot's windows (hold_on: the first token was not ID)
                     sl.t0 = Clock::now();
                     sl.ids = live;
+                    sl.imgs = live_imgs;
                     {   // the penalty window of the slot's decode: the reply, from the last prompt token (the first window fed it), as the solo loop counts it
                         const bool slot_pen = req_sp.penalty_last_n > 0 && (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);
                         sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;
@@ -24573,7 +24632,8 @@ int main(int argc, char** argv) {
                         sl.draft_ready = true;
                     }
                     sl.cvec = cvec_cached;
-                    sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
+                    sl.img = !live_imgs.empty();   // pictures: matched by `imgs` too (STRATA_SLOT_IMG_CACHE=0: not cached)
+                    const bool slot_ck_ok = !sl.img || slot_img_cache_env();   // the slot keeps a turn checkpoint
                     const ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
                     for (size_t i = 0; i < checks.size(); ++i) {
@@ -24595,14 +24655,14 @@ int main(int argc, char** argv) {
                             }
                     // STRATA_SLOT_CKPT_MOVE: this request's own turn checkpoint (or the one it moved out of this slot)
                     // moves into the slot; a pinned prefix, a root and any other the chain shares are copied as before
-                    const bool move_best = slot_ckpt_move_env() && best != nullptr && !best_lent && !sl.img &&
+                    const bool move_best = slot_ckpt_move_env() && best != nullptr && !best_lent && slot_ck_ok &&
                                            !best->pinned && ((turn_at > 0 && (int64_t) best->ids.size() == turn_at) ||
                                             (int64_t) best->ids.size() == moved_in);
                     const auto tc3 = Clock::now();
                     if (move_best) {
                         sl.checks.push_back(std::move(checks[best_at]));
                         checks.erase(checks.begin() + (std::ptrdiff_t) best_at);
-                    } else if (best != nullptr && !sl.img) {
+                    } else if (best != nullptr && slot_ck_ok) {
                         if (ckpt_pool.on()) {   // a copy into a dropped checkpoint's vectors (their pages are in)
                             ConvCheckpoint c = ckpt_pool.take();
                             c = *best;

@@ -55,7 +55,9 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, const RopeTab& rt) {
+                        const int32_t* __restrict__ mtab, const RopeTab& rt, const int32_t* rope_off) {
+    // pictures: the session's cells run ahead of their rotary positions by this (0 for text: the same integers)
+    const int off = rope_off != nullptr ? rope_off[0] : 0;
     __shared__ float values[D];
     __shared__ float partials[32];
     const int d = threadIdx.x;
@@ -101,8 +103,8 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         // The spare (pos == 0) keeps its zero angle; under YaRN the mscale magnitude still rides in
                         // through cos(0) - which is exactly what the queries are scaled by, so the top-k is unmoved.
                         float c, s;
-                        if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
-                            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair)) * powf(theta_scale, float(pair));
+                        if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair) - off, pair, c, s))) {
+                            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair) - off) * powf(theta_scale, float(pair));
                             rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
                         }
                         const float a = values[pair], z = values[pair + ROT / 2];
@@ -126,9 +128,9 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt, const int32_t* rope_off) {
     append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
-                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, rope_off);
 }
 // dec3 D5 STRATA_IDX_APPEND_PAR (default on, =0 the loop above): the window's n_steps <= PG steps at once, 128 threads a
 // step.  append_body's arithmetic per step, the tail a step reads being the latest earlier step's key in that slot (or
@@ -144,7 +146,8 @@ __global__ void __launch_bounds__(PG * D) append_par(const float* __restrict__ r
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt, const int32_t* rope_off) {
+    const int off = rope_off != nullptr ? rope_off[0] : 0;   // (as append_body)
     __shared__ float inc[PG][D];
     __shared__ float vals[PG][D];
     __shared__ float part[PG][4];
@@ -158,7 +161,7 @@ __global__ void __launch_bounds__(PG * D) append_par(const float* __restrict__ r
     }
     if (cell0) {   // block-uniform
         append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos,
-                         max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                         max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, rope_off);
         return;
     }
     const int g = threadIdx.x / D, d = threadIdx.x % D;
@@ -211,8 +214,8 @@ __global__ void __launch_bounds__(PG * D) append_par(const float* __restrict__ r
         if (d < ROT) {
             const int pair = d % (ROT / 2);
             float c, s;
-            if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
-                const float theta_extrap = mrope_pos(mtab, rope_pos, pair) * powf(theta_scale, float(pair));
+            if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, rope_pos, pair) - off, pair, c, s))) {
+                const float theta_extrap = (mrope_pos(mtab, rope_pos, pair) - off) * powf(theta_scale, float(pair));
                 rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
             }
             const float a = vals[g][pair], z = vals[g][pair + ROT / 2];
@@ -253,7 +256,7 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
     }
     append_body<TAB>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
                      L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
-                     ext_factor, mscale, mtab, rt);
+                     ext_factor, mscale, mtab, rt, L.rope_off[i]);
 }
 // ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
 // the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
@@ -408,20 +411,20 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
         if (rt.cos != nullptr)
             append_par<true><<<1,PG*D,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,b.rope_off);
         else
             append_par<false><<<1,PG*D,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,b.rope_off);
     } else
     if (rt.cos != nullptr)
         append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,b.rope_off);
     else
         append<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,b.rope_off);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

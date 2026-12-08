@@ -21,6 +21,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -2058,6 +2059,7 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 }  // namespace
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
+    const strata::kernels::MropePromptTableOff no_prompt_table;   // its positions are staged (rope_pos), never looked up
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -2069,6 +2071,7 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
+    const strata::kernels::MropePromptTableOff no_prompt_table;   // its positions are staged (rope_pos), never looked up
     if (prefill_dev_exec_[T]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
@@ -2076,6 +2079,7 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err, CondCap* cc) {
+    const strata::kernels::MropePromptTableOff no_prompt_table;   // its positions are staged (rope_pos), never looked up
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec && cc == nullptr) return true;
     using namespace strata::kernels;
@@ -2137,6 +2141,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err, CondCap* c
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err, CondCap* cc) {
+    const strata::kernels::MropePromptTableOff no_prompt_table;   // its positions are staged (rope_pos), never looked up
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec && cc == nullptr) return true;
     using namespace strata::kernels;
@@ -2172,6 +2177,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err, CondCap* cc
 // STRATA_MTP_COND: [round, keep(0) -> h1] -> IF h1 [step 1, keep(1) -> h2] -> IF h2 [...] ... -> IF h_{steps-1} [step steps-1]
 // (Basalt's conditional.cpp, MIT).  Each handle is reset to 0 at every launch, so a skipped step skips every later one.
 bool MtpDrafter::capture_cond(int T, int steps) {
+    const strata::kernels::MropePromptTableOff no_prompt_table;   // its positions are staged (rope_pos), never looked up
 #if defined(STRATA_USE_HIP) || !defined(CUDART_VERSION) || CUDART_VERSION < 12040
     (void) T; (void) steps;
     return false;
@@ -2339,7 +2345,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             stp[i * 4 + 1] = (int32_t) (cell + 1);
             stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
             stp[i * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
+            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = rope_pos(cell);
         }
         if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
             err = "mtp prefill: the input records upload failed";
@@ -2385,7 +2391,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             h_step_[t * 4 + 1] = (int32_t) (cell + 1);
             h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);
             h_step_[t * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
+            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = rope_pos(cell);
         }
         if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
                             cs_) != cudaSuccess ||
@@ -2490,7 +2496,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         h_step_[row * 4 + 1] = (int32_t) (cell + 1);
         h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = rope_pos(cell);
     };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
@@ -2764,7 +2770,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         h_step_[row * 4 + 1] = (int32_t) (cell + 1);
         h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = rope_pos(cell);
     };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];

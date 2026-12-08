@@ -31,6 +31,15 @@ namespace strata::core {
 struct SessionState {
     int64_t max_cells = 0;
 
+    /// PICTURES.  A picture of n rows takes max(nx, ny) rotary positions, so after it a cell's position is its index
+    /// minus the cells the pictures before it saved.  The prompt path reads positions from the request's table; a
+    /// decode-style window has no table and subtracts this from the cell index instead (it only ever reads cells
+    /// with no picture row among them, where the difference is one number).  0 for text: the same positions as
+    /// without pictures.  `rope_off` is the host's copy (the windows' staged positions use it), `rope_off_dev` the
+    /// device's ((1,) i32, the indexer's block rotation reads it); session_set_rope_off writes both.
+    int32_t rope_off = 0;
+    int32_t* rope_off_dev = nullptr;
+
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
 
@@ -106,6 +115,9 @@ void session_release(SessionState& s);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+/// Sets SessionState::rope_off on the host and the device.  Call it only while none of THIS session's windows is in
+/// flight (it waits for the device before and after the write; no write and no wait when the value is the same).
+bool session_set_rope_off(SessionState& s, int32_t off);
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///

@@ -66,6 +66,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
     n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
+    n += 64;                                     // rope_off_dev
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
@@ -122,7 +123,31 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
+    // the rotary offset of the conversation's pictures (session_set_rope_off): 0, and never touched by session_zero
+    s.rope_off_dev = (int32_t*) take(64);
+    s.rope_off = 0;
+#if !defined(STRATA_GPU_METAL)
+    if (cudaMemset(s.rope_off_dev, 0, 64) != cudaSuccess) return 0;
+#endif
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) s.qsa_states[s.qsa_ord0 + j].idx_rope_off = s.rope_off_dev;
     return used;
+}
+
+bool session_set_rope_off(SessionState& s, int32_t off) {
+    if (s.rope_off == off) return true;
+    if (s.rope_off_dev == nullptr) return false;
+#if !defined(STRATA_GPU_METAL)
+    // a small pageable copy may return before it lands, and the windows run on their own streams: the device is
+    // idle before the write and after it
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(s.rope_off_dev, &off, sizeof off, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+#endif
+    s.rope_off = off;
+    return true;
 }
 
 void session_release(SessionState& s) {

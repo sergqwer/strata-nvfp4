@@ -55,6 +55,15 @@ public:
     bool native_experts() const { return native_experts_; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    /// Pictures: the rotary position of a cell this drafter reads or writes.  `thw` is the request's position table
+    /// ([cells][3]: t, h, w; the host's, valid until the next call) - a cell inside it is at its t (a text cell's
+    /// h and w are the same; a picture row takes its t) - and a cell past it is at `cell - off`.  (nullptr, 0, 0),
+    /// the default: every cell at its index, as for text.  The drafter's graphs never take the position table.
+    void set_rope_positions(const int32_t* thw, int64_t cells, int32_t off) {
+        rope_thw_ = thw;
+        rope_cells_ = thw != nullptr ? cells : 0;
+        rope_off_ = off;
+    }
     /// STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, opt-in, changes the output): the draft layer's router is biased like
     /// the verifier's STRATA_ROUTE_RESIDENT, with `res_row` (a device residency row of 512 experts: slot or -1) as the
     /// table.  nullptr switches it off.
@@ -411,6 +420,12 @@ private:
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t cell_floor_ = 0;    // KVA: no draft cell below this one is read or built (set_cell_floor)
+    const int32_t* rope_thw_ = nullptr;   // set_rope_positions
+    int64_t rope_cells_ = 0;
+    int32_t rope_off_ = 0;
+    int32_t rope_pos(int64_t cell) const {
+        return cell >= 0 && cell < rope_cells_ ? rope_thw_[(size_t) cell * 3] : (int32_t) cell - rope_off_;
+    }
     bool floor_on_ = false;     // enable_cell_floor: the attention goes through window_ids_floor
     int32_t *h_floor_ = nullptr, *m_floor_ = nullptr;   // the floor, mapped: the kernel reads it when it runs
     int64_t prompt_len_ = 0;

@@ -221,6 +221,10 @@ struct QsaIndexerBuffers {
     float* dead = nullptr;
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
+    /// (1,) i32 on the device, null = 0: what a decode window's append takes off the completed block's rotary position
+    /// (the session's cells run ahead of their positions by the cells its pictures saved: SessionState::rope_off).
+    /// The native indexer's window appends read it; the prompt path, which has the position table, leaves it null.
+    const int32_t* rope_off = nullptr;
 };
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and
