@@ -77,6 +77,11 @@ and their limits. Report what you actually measured and label estimates separate
   fork `586dc5e` Linux source build (CUDA 13.0), NVFP4 GPTQ pack, 294,912-token window, `--kv int8 --kv-resident 32768`;
   **10 consecutive strict-256K runs (≥262,144 prompt tokens), 13/13 retrieval and reasoning checks on every run**,
   ~2,857 tok/s prefill and 102.6 tok/s decode at ~262K, 22.9 GiB VRAM peak; same-box llama.cpp UD-Q4_K_XL comparison.
+- [2026-11-23: RTX 3090 24 GB, i7-12700KF, 128 GB DDR4 (Windows 11)](../bench/results/2026-11-23-community-rtx3090-fp4-local-256k/README.md):
+  Strata 0.1.61 (commit 2572b0e0), nvidia/Qwen3.8-Flash-Next-FP4-Local, 262,144-token context, fp16 KV with `--kv-resident 32768`;
+  prefill 1,996 / 2,405 tok/s at 4K / 16K fresh prompts, decode 62.8 short / 68.3 agent-session tok/s, TTFT 0.50-6.71 s,
+  70.3 % conversation-cache hit over five agent turns; speed-only suite (no correctness checks), the reporter's
+  `strata-fp4-local.json` config included.
 
 ## Run the standard benchmark
 
