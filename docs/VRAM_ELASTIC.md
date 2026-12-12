@@ -68,6 +68,25 @@ Content-Type: application/json          (anything else: 415)
 - `VRAM: a prompt's loan is still out`.
 - A device error before the resize: `VRAM: <cuda error>`.
 
+## Letting a `VRAM` land through a running decode (`BPAUSE`, `POST /v1/pause`)
+
+`POST /v1/pause {"ttl_s": N}` (0..60) freezes the batch windows for N seconds so a `VRAM` or `VENC` can land between
+them while the slots stay alive: the server writes the engine's `BPAUSE <ms>` control line, which the read loops take
+even while slots stream. A freeze is armed and lifted by APPLYING a line, so `BPAUSE 0` also wakes a read that is
+already waiting. While frozen the batch step and the pump do nothing, the refusal above does not fire, and no new
+prompt chunk starts either: the prompt read is held at its chunk boundaries (`pause_wait()`), which is where a cold
+20k-token read spends the card. A drain may only set or clear the freeze timestamp — a remap is never run mid-read.
+The pause takes no request `ctl` (under it it would reach the engine only after that request ended), its answer
+arrives outside `lines`, and the line goes under `wlock` so it cannot interleave with a request line. The TTL is the
+safety valve: a requester that dies without resuming cannot freeze the decode for good. Answers
+`{"status": "ok", "pause_ms": ...}`; a bad `ttl_s` is 400, a dead or silent engine 503. `not loaded` answers like
+`/v1/vram`. **(code)**
+Everything here is paid in chunk boundaries, not in milliseconds: the ack and the resumed read arrive at the next
+boundary. Measured (RTX 6000D, 120B MoE, two 20k-token streams + an image program): a 30 GiB window landed ~2 s into
+a live decode, the decode paid ~1-2 s and then ran ~1.7x faster on the full expert cache, both streams alive. On a
+26k-token read at `prompt_chunk` 8192 (a ~1.1 s period): ack 0.77-0.81 s, and a 5 s pause held the read for 4.7-5.3 s
+while the decoding slots paid nothing; a decode freeze answered in 4-15 ms and streamed 0 bytes while frozen.
+
 ## Failure inside a resize **(code)**
 
 Two failures can happen after the cache has changed. In both the engine answers `ERR` (HTTP 400) and keeps serving,

@@ -18087,9 +18087,69 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        // BPAUSE (1.12, fixed 1.12-2): the pause state is declared here, not in the main loop, so batch_step and
+        // pump see it too: a frozen window means NO loop starts a new window, not only the main one (the prompt
+        // read loops ran windows past the freeze before).  The TTL stays the safety valve.
+        std::atomic<Clock::time_point> vram_pause_until{Clock::time_point{}};   // set by the main thread, read by the reader thread
+        auto vram_paused = [&] { const auto until = vram_pause_until.load();   // ONE load: the deadline cannot tear mid-check
+                                 return until != Clock::time_point{} && Clock::now() < until; };
+        // the control lines between windows (1.12-2): shared by the main dispatch and the read loops' drains,
+        // so BPAUSE/VRAM/VENC are read WHILE streams run too - before, a streaming request hid them in the queue
+        // until its admission (the pause the owner saw as 'not working').  true: the line was a control command.
+        // 1.12-3: a read loop may ONLY set/clear the freeze (one timestamp, no device work): VRAM and VENC stay
+        // in the queue for the main dispatch between requests.  Running vram_command here mid-read crashed the
+        // engine at 12:34 (std::out_of_range); the read loops must never execute a remap.
+        auto bpause_cmd = [&](const std::string& line) -> bool {
+            if (line.rfind("BPAUSE ", 0) != 0) return false;
+            const long b_ms = std::atol(line.c_str() + 7);
+            vram_pause_until = b_ms > 0 ? Clock::now() + std::chrono::milliseconds(b_ms) : Clock::time_point{};
+            std::printf("BPAUSE %ld ms\n", b_ms > 0 ? b_ms : 0L);
+            std::fflush(stdout);
+            return true;
+        };
+        // BPAUSE holds the prompt reads too: while the windows are frozen no new prompt chunk starts, so a cold
+        // read leaves the card alone between its chunks.  Applying a line is what arms AND lifts the freeze
+        // (`BPAUSE 0` wakes a frozen read); a read loop still runs no device command (1.12-3).
+        auto pause_wait = [&] {
+            while (true) {
+                {   std::lock_guard<std::mutex> lk(in_mu);   // the read loops' own BPAUSE drain (1.12-2)
+                    for (auto it = in_lines.begin(); it != in_lines.end();)
+                        if (bpause_cmd(*it)) it = in_lines.erase(it); else ++it;
+                }
+                if (!vram_paused()) return;   // not frozen, or just released: the read goes on
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        };
+        auto ctrl_cmd = [&](const std::string& line) -> bool {
+            if (bpause_cmd(line)) return true;   // the freeze itself: one parse, one ack format (bpause_cmd above)
+            if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
+                std::string verr;
+                if (batch_on() && !vram_paused()) verr = "VRAM: not while batch slots are decoding";
+                else vram_command(line, verr);
+                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                return true;
+            }
+#if defined(STRATA_HAVE_VISION_GPU)
+            if (line.rfind("VENC ", 0) == 0) {   // --vision-gpu (above): a picture, between the windows
+                std::string verr;
+                // af8b76c: VENC runs between two batch windows too - venc_command waits for the device, lends the
+                // cache's last slots and puts every expert back before it returns, so no freeze is needed for it
+                venc_command(line, verr);
+                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                return true;
+            }
+#endif
+            return false;
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
+            if (vram_paused()) {   // BPAUSE: no window starts (every loop enters here); true = a fine no-op
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return true;
+            }
             bool mtp_drafting = false;   // this fork: the MTP slots draft after this window (they fit the windows)
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
@@ -18786,6 +18846,10 @@ int main(int argc, char** argv) {
         strata::program::PipeProbe p4(n_pipe, pg.size());
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
+            if (vram_paused()) {   // BPAUSE: no stage moves while the windows are frozen; true = a fine no-op
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return true;
+            }
             ++pipe_tick;
             const strata::program::PipeProbe::PumpScope p4_scope(p4);
             if (p4.timing()) {
@@ -19152,6 +19216,9 @@ int main(int argc, char** argv) {
                 if (seconds >= 0 && std::chrono::duration<double>(Clock::now() - t0).count() >= seconds) return false;
             }
         };
+        // BPAUSE <ms> (the watcher's VRAM pause): the batch windows freeze for that long, so a VRAM/VENC lands
+        // between them while the slots stay alive.  The TTL is the safety valve: a watcher that ends without
+        // BPAUSE 0 cannot freeze the decode for good.
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -19164,6 +19231,7 @@ int main(int argc, char** argv) {
                 if (!try_next_line(line)) {
                     if (pressure_ms > 0 && Clock::now() - pressure_at >= std::chrono::milliseconds(pressure_ms))
                         ram_pressure("between batch windows");
+                    // no freeze check here: batch_step/pump below open with the same guard (BPAUSE: no window starts)
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
@@ -19226,25 +19294,7 @@ int main(int argc, char** argv) {
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
                 continue;
             }
-            if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
-                std::string verr;
-                if (batch_on()) verr = "VRAM: not while batch slots are decoding";
-                else vram_command(line, verr);
-                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
-                std::fflush(stdout);
-                continue;
-            }
-#if defined(STRATA_HAVE_VISION_GPU)
-            if (line.rfind("VENC ", 0) == 0) {   // --vision-gpu (above): a picture, between requests
-                std::string verr;
-                // between two batch windows too: venc_command waits for the device, lends the cache's last slots and puts every
-                // expert back in its slot before it returns, so the slots decode on exactly the experts they had
-                venc_command(line, verr);
-                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
-                std::fflush(stdout);
-                continue;
-            }
-#endif
+            if (ctrl_cmd(line)) continue;   // BPAUSE/VRAM/VENC between the windows
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
             if (!adapt_tick(true)) {
@@ -21595,6 +21645,7 @@ int main(int argc, char** argv) {
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
+                    pause_wait();   // BPAUSE: no prompt chunk starts while the windows are frozen
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
@@ -21688,6 +21739,7 @@ int main(int argc, char** argv) {
                         }
                         std::lock_guard<std::mutex> lk(in_mu);   // a BSTOP that came meanwhile ends its slot at its next window
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
+                            if (bpause_cmd(*it)) { it = in_lines.erase(it); continue; }   // BPAUSE only here: VRAM/VENC stay in the queue for the main dispatch (1.12-3)
                             if (it->rfind("BSTOP ", 0) == 0) {
                                 const int b = std::atoi(it->c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
@@ -21941,11 +21993,12 @@ int main(int argc, char** argv) {
                         bool read_ok = true;
                         std::string read_err;
                         in_prompt_read = true;
-                        sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
+                        sp.stop_at_chunk = [&] { return vram_paused() || want_yield.load(std::memory_order_acquire) >= 0; };
                         share_gate();   // on this thread, before the reader starts
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
+                                pause_wait();   // BPAUSE: the read's thread starts no chunk in a freeze
                                 if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                                 read_ok = sp.run(ids.data() + q0, b0 - q0, q0, read_err);
                             } catch (const std::exception& x) {
@@ -21982,6 +22035,7 @@ int main(int argc, char** argv) {
                             // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD ends the read at
                             // its next chunk
                             for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                if (bpause_cmd(*it)) { it = in_lines.erase(it); continue; }   // BPAUSE only here: VRAM/VENC stay in the queue for the main dispatch (1.12-3)
                                 if (it->rfind("BSTOP ", 0) == 0) {
                                     const int b = std::atoi(it->c_str() + 6);
                                     if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
@@ -22026,7 +22080,7 @@ int main(int argc, char** argv) {
                             e = read_err;
                             return false;
                         }
-                        if (q < b0 && give_way(want_yield.load(), q, e)) return false;
+                        if (q < b0 && want_yield.load() >= 0 && give_way(want_yield.load(), q, e)) return false;
                         q0 = q;   // done, or the give-way was not taken there: the rest goes on the same way
                     }
                     return true;
@@ -22120,6 +22174,7 @@ int main(int argc, char** argv) {
                     {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD is for this read
                         std::lock_guard<std::mutex> lk(in_mu);
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
+                            if (bpause_cmd(*it)) { it = in_lines.erase(it); continue; }   // BPAUSE only here: VRAM/VENC stay in the queue for the main dispatch (1.12-3)
                             if (it->rfind("BSTOP ", 0) == 0) {
                                 const int b = std::atoi(it->c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;

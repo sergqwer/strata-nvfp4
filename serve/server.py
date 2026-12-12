@@ -1368,6 +1368,10 @@ class StrataEngine:
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
         #                                                 a request that sees the new number sees the new queues (#4451)
         self.lines: queue.Queue = queue.Queue()
+        # BPAUSE's answer arrives OUT of `lines` (issue #39): a pause must land while a request is running, and
+        # `ctl` belongs to the requests - but an answer left in `lines` would be eaten by the streaming request.
+        self.pause_ans: str | None = None
+        self.pause_ready = threading.Event()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
@@ -1467,12 +1471,18 @@ class StrataEngine:
                     continue
                 except (IndexError, ValueError):
                     pass
+            if line.startswith("BPAUSE "):              # the pause's answer: not a request's line (#39)
+                self.pause_ans = line
+                self.pause_ready.set()
+                continue
             lines.put(line)
         if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
             self.ended = True                           # its output closed: it is gone, even before the OS says so
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
         lines.put(None)
+        self.pause_ans = None
+        self.pause_ready.set()               # a pause that is waiting learns the engine is gone
         for q in slot_q:
             q.put(None)
 
@@ -1628,6 +1638,26 @@ class StrataEngine:
     def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
         with self._exclusive_control():
             return self._vram(reserve_mib, timeout)
+
+    def pause(self, ttl_ms: int, timeout: float = 30.0) -> dict:
+        """BPAUSE (the owner's decode pause): `BPAUSE <ttl_ms>` read between the batch windows (the engine's read
+        loops dispatch it even while slots stream, 1.12): the windows freeze for that long so a VRAM/VENC lands;
+        0 resumes now.  The engine's TTL is the safety valve.  -> {"pause_ms": ...}."""
+        # No _exclusive_control here on purpose (issue #39): `ctl` belongs to the requests, so under it a pause
+        # written during a request reached the engine only AFTER the request ended.  The pump delivers the
+        # engine's answer in pause_ready, so this exchange needs no ctl (wlock inside _send is a different lock).
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        self.pause_ready.clear()                     # only the answer to THIS line counts
+        self._send(f"BPAUSE {int(ttl_ms)}")      # wlock here: the line must not interleave with a request line
+        if not self.pause_ready.wait(timeout):
+            raise EngineDied("the engine did not answer the BPAUSE command")
+        line = (self.pause_ans or "").strip()
+        if not line:
+            raise EngineDied("the engine ended")
+        if not line.startswith("BPAUSE "):           # the engine always acks "BPAUSE <ms>"
+            raise EngineDied("the engine answered the pause with: " + line[:80])
+        return {"pause_ms": int(line.split()[1])}
 
     def vision_encode(self, image: str, out: str, timeout: float | None = None) -> int:
         """--vision-gpu: `VENC <image> <out>` between requests (the caller holds the service's FIFO): the engine reads the picture on the GPU in
@@ -5846,6 +5876,19 @@ class Service:
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
+    def vram_pause(self, ttl_s: float) -> dict:
+        """BPAUSE, POST /v1/pause: freeze the batch windows for ttl_s seconds (0 resumes now) so a VRAM/VENC
+        lands between them while the slots stay alive.  A batch engine only; the engine's own TTL is the safety
+        valve.  Unlike #533's vram() this does NOT wait for the running requests: the engine answers between its
+        windows.  -> {"status": ..., "pause_ms": ...}."""
+        if not hasattr(self.engine, "pause"):
+            raise ValueError("this engine cannot pause its batch windows")
+        if not getattr(self.engine, "batch", 0):
+            raise ValueError("pause needs a batch engine (--parallel/--batch)")
+        if not self.loaded():
+            return {"status": "not loaded"}
+        return {"status": "ok", **self.engine.pause(int(ttl_s * 1000))}
+
     def vram(self, reserve_mib: int | None) -> dict:
         """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
         started with), applied between requests - a request that is running finishes first (up to wait_s).  Only an
@@ -8899,6 +8942,17 @@ def make_handler(svc: Service):
                             svc.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
+                    return
+                if path == "/v1/pause":                      # BPAUSE: freeze the batch windows for a VRAM/VENC landing
+                    if not self._own_page("the VRAM pause"):
+                        return
+                    t = req.get("ttl_s")
+                    if not isinstance(t, (int, float)) or isinstance(t, bool) or t < 0 or t > 60:
+                        raise ValueError("ttl_s: a number of seconds, 0..60 (0 resumes now)")
+                    try:
+                        self._json(200, svc.vram_pause(float(t)))
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
