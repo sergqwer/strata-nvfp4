@@ -22,6 +22,7 @@ page).
 | `qwen-nvidia-nvfp4` | **NVIDIA's** NVFP4 of the original, censored Qwen3.8-Flash-Next ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4), ModelOpt), converted for Strata with its experts bit for bit: [Maximilian228/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Strata](https://huggingface.co/Maximilian228/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Strata) | NVIDIA Open Model License and the Qwen Community License 1.0 |
 | `qwen-nvfp4-mix` (128 GB) | the original Qwen3.8-Flash-Next, our GPTQ NVFP4 with Q8_0 in 38 of 48 layers, more exact, half the speed; censored unless `--uncensored on`: [Maximilian228/Qwen3.8-Flash-Next-NVFP4-Q8-Mix-Strata](https://huggingface.co/Maximilian228/Qwen3.8-Flash-Next-NVFP4-Q8-Mix-Strata) | Qwen Community License 1.0 |
 | `qwen-q8` (128 GB) | the original Qwen3.8-Flash-Next, every expert Q8_0, the most exact, runs in the low-RAM mode; censored unless `--uncensored on`: [Maximilian228/Qwen3.8-Flash-Next-Q8_0-Strata](https://huggingface.co/Maximilian228/Qwen3.8-Flash-Next-Q8_0-Strata) | Qwen Community License 1.0 |
+| `venus-nvfp4-gptq` | [Agent-Venus-125BA6B](https://huggingface.co/inclusionAI/Agent-Venus-125BA6B), inclusionAI's agentic fine-tune of Qwen3.8-Flash-Next, every expert NVFP4 by our GPTQ; censored: [Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata](https://huggingface.co/Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata) | Qwen Community License 1.0 |
 | `qwen`, `swift`, `coder`, `unsloth` | upstream Strata's GGUF models: ISTA-DASLab's GSQ-RCO quants of Qwen3.8-Flash-Next, Swift 1.5 and the Coder, Unsloth's ~3.5-4-bit files (UD-IQ4_XS, UD-Q3_K_XL, UD-Q4_K_XL) | as upstream lists them |
 
 - **The NVFP4 models come ready-made:** the expert pack, the dense GGUF, the FP8 n-gram table, the BF16 embedding
@@ -41,6 +42,19 @@ page).
   NVIDIA, mix and Q8_0 sets keep their own layer. On a card that holds as many experts as an RTX 5090, setup also
   fetches the DFlash2 drafter (1.2 GB once), the Auto of 0.2.15-nvfp4.2 and .3, which `STRATA_AUTO_NEW_MTP=0` brings
   back. After `update.cmd` from an older release, run `prepare-model.cmd` once to get the tuned layer.
+- **`venus-nvfp4-gptq` (0.2.15-nvfp4.10):** the experts, the dense weights, the embedding and the MTP draft head are
+  Agent-Venus's own; the 51 GB n-gram table is Qwen's file, linked when another model here has it. Its experts have 31% of
+  plain rounding's error (lower in all 48 layers). It drafts with its own MTP layer and decodes at Flash-Next's speed
+  (220-238 against 219 tokens/s on the request below, RTX 5090). Text, pictures and tool calls work; its accuracy against
+  its BF16 original and its agentic benchmarks are not measured here. The censorship switch is not offered for it: that
+  vector was made on Qwen's weights.
+- **Thinking loops: `"reasoning_loop_recovery": "close"` (0.2.15-nvfp4.10).** On a real 72K-token Claude Code request
+  with the authors' sampling, Agent-Venus repeated the same passages in its thinking without end in 3 of 12 runs
+  (Flash-Next: 0 of 6). With this setting the server looks for repeated passages every 512 tokens and, when it finds a
+  loop, ends the thinking with a short wrap-up line, and the model goes on to its answer or tool call: 0 of 12 runs stuck.
+  From four texts it really got stuck in it got out 12 times of 12; without help 3 of 12. Setup writes it for
+  `venus-nvfp4-gptq`; for another model add it to `strata-<model>.json`. It looks at the thinking only, not at repeated
+  tool calls, and a loop is noticed after 2,000-9,000 tokens.
 - **`qwen-nvfp4-gptq` is the default** where the PC meets the [requirements](#requirements); a PC below them gets a
   GGUF model as the default, and `--family qwen-nvfp4-gptq --yes` installs it anyway.
 - **Disable censorship (off by default):** for `qwen-nvfp4-gptq`, `qwen-nvfp4-mix`, `qwen-q8` and the original Qwen's
@@ -88,8 +102,8 @@ page).
   nothing.
 - **Updates:** `UPDATE.bat` (`./update.sh`) runs `git pull`, then installs the engine the new version needs; the
   model files stay. The release also has a stand-alone Windows bundle (`strata-nvfp4-v<version>-windows-x64.zip`) that
-  updates itself with `update.cmd`; its `prepare-model.cmd` downloads `qwen-nvfp4-gptq` ready-made, the files and
-  revision setup pins, with the same censorship switch, off by default.
+  updates itself with `update.cmd`; its `prepare-model.cmd` downloads `qwen-nvfp4-gptq` (or `venus`, `qwen4`) ready-made,
+  the files and revision setup pins, with the same censorship switch, off by default.
   `strata update` (`python strata.py update`) runs the same updater for the folder it is in: `update.cmd`'s in a
   release folder, `UPDATE.bat` / `./update.sh` in a clone; `strata update --check` only says whether a newer release
   (or, in a clone, newer commits) is there. Upstream's signed engine feed is used only when you name it (`--feed`).

@@ -23,7 +23,8 @@ import test_setup_qwen36 as q36  # noqa: E402
 
 PC128 = g.PROFILES["128GB-1x24GB"]
 # every NVFP4 family published (test_setup_nvfp4's tables; its FILLED has the GPTQ and NVIDIA uploads only)
-REPOS = {**n.FILLED, setup.QWEN_MIX_REPO: n.table("qwen-mix"), setup.QWEN_Q8_REPO: n.table("qwen-q8")}
+REPOS = {**n.FILLED, setup.QWEN_MIX_REPO: n.table("qwen-mix"), setup.QWEN_Q8_REPO: n.table("qwen-q8"),
+         setup.VENUS_REPO: n.table("venus")}
 
 
 def fork_install(ram, found, argv, configs=(), answers=None, extra=()):

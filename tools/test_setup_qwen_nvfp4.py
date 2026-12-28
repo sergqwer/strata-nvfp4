@@ -68,11 +68,12 @@ class AsCommitted(unittest.TestCase):
         code, out, cfg, _ = run(ram, found, ["--no-start"], repos=setup.NVFP4_REPOS, answers="")
         self.assertEqual(code, 0, out[-3000:])
         lines = menu_lines(out)
-        self.assertEqual(len(lines), 4 + len(setup.FAMILIES) + len(setup.OWN_PATH_FAMILIES))   # (strata-nvfp4 0.2.15: DeepSeek gone upstream)   # + upstream's Qwen3.6
+        self.assertEqual(len(lines), 5 + len(setup.FAMILIES) + len(setup.QWEN4_GEODE_FAMILIES) + len(setup.OWN_PATH_FAMILIES))   # (strata-nvfp4 0.2.15: DeepSeek gone upstream)   # + upstream's Qwen3.6
         self.assertTrue(lines[0].startswith("1) Qwen3.8-Flash-Next (NVFP4, GPTQ)"), lines)
         self.assertTrue(lines[1].startswith("2) Qwen3.8-Flash-Next (NVIDIA's NVFP4)"), lines)
         self.assertTrue(lines[2].startswith("3) Qwen3.8-Flash-Next (NVFP4 + Q8_0 mix)"), lines)   # 0.1.42-nvfp4.2
         self.assertTrue(lines[3].startswith("4) Qwen3.8-Flash-Next (Q8_0)"), lines)
+        self.assertTrue(lines[4].startswith("5) Agent-Venus-125BA6B (NVFP4, GPTQ)"), lines)        # 0.2.15-nvfp4.10
         self.assertNotIn("not offered", out)
         self.assertNotIn("<- needs", out)                                       # 128 GB: nothing short
         self.assertEqual(cfg["model_name"], "qwen3.8-flash-next-gptq-nvfp4")   # the default since 0.1.41-nvfp4.5
@@ -105,13 +106,70 @@ class AsCommitted(unittest.TestCase):
             self.assertIn(setup.repo_dir(QG), arg(cfg, "--ple-gguf"))
 
 
+class Venus(unittest.TestCase):
+    """0.2.15-nvfp4.10: Agent-Venus-125BA6B - its own files, Qwen's n-gram table linked, the way out of thinking loops on,
+    no censorship switch (the vector was made on Qwen's weights)."""
+    F, REV = "venus-nvfp4-gptq", "ba1a50c796ba6846a9b9ff30517b44de2c4458d7"
+
+    def install(self, d, *more, got=None, **kw):
+        ram, found = PROFILES["128GB-1x24GB"]
+        return run(ram, found, ["--family", self.F, "--no-start", "--models-dir", d, *more], repos=setup.NVFP4_REPOS,
+                   downloads=[] if got is None else got, **kw)
+
+    def test_an_install_beside_flash_next(self):
+        ram, found = PROFILES["128GB-1x24GB"]
+        with tempfile.TemporaryDirectory() as d:
+            code, out, _c, _ = run(ram, found, ["--family", "qwen-nvfp4-gptq", "--no-start", "--models-dir", d], repos=setup.NVFP4_REPOS, downloads=[])
+            self.assertEqual(code, 0, out[-3000:])
+            got = []
+            code, out, cfg, _ = self.install(d, got=got)
+            self.assertEqual(code, 0, out[-3000:])
+            url = f"https://huggingface.co/{setup.VENUS_REPO}/resolve/{self.REV}/"
+            for own in ("pack/experts.bin", "pack/dense.bin", "venus-nvfp4-gptq-dense.gguf", "token-embd-bf16.gguf", "mtp/experts.bin", "mtp/dense.bin"):
+                self.assertIn(url + own, got)
+            self.assertNotIn(url + "ple-fp8.gguf", got)
+            self.assertIn("ple-fp8.gguf: the same file as", out)
+            self.assertEqual((cfg["model_name"], cfg["reasoning_loop_recovery"]), ("qwen3.8-flash-next-agent-venus-nvfp4", "close"))
+            self.assertTrue(cfg["log"].replace("\\", "/").endswith("/strata-venus-nvfp4.log"), cfg["log"])
+            self.assertIn("Its license: Qwen Community License 1.0", out)
+            self.assertNotIn("--control-vector-scaled", cfg["args"])
+            self.assertNotIn("uncensored", cfg)
+            self.assertNotIn("rt-tuned", out)                              # Basalt's layer is Qwen's: its own MTP layer drafts
+
+    def test_the_others_get_no_loop_setting(self):
+        ram, found = PROFILES["128GB-1x24GB"]
+        code, out, cfg, _ = run(ram, found, ["--family", "qwen-nvfp4-gptq", "--no-start"], repos=ALL)
+        self.assertEqual(code, 0, out[-3000:])
+        self.assertNotIn("reasoning_loop_recovery", cfg)
+
+    def test_uncensored_is_not_offered(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, out, _cfg, _ = self.install(d, "--uncensored", "on")
+            self.assertNotEqual(code, 0)
+            self.assertIn("--uncensored is offered for", out)
+
+    def test_it_drafts_with_its_own_layer(self):
+        from strata_control import drafting
+        name = "qwen3.8-flash-next-agent-venus-nvfp4"
+        self.assertFalse(drafting.fork_tuned_wanted(name))
+        self.assertFalse(drafting.supported_model(name))                   # DFlash2 was trained on Qwen's weights
+        self.assertTrue(drafting._FLASH_NEXT_OTHER.match(name))            # Basalt's drafting flags with the set's own layer
+
+    def test_it_is_read_back_as_its_own_family(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "strata-venus-nvfp4.json"
+            p.write_text(json.dumps({"exe": "x", "args": ["--max-context", "131072", "--kv", "int8"]}))
+            ch = setup.choices_from_config(p)
+            self.assertEqual((ch["family"], ch["model"]), (self.F, "NVFP4"))
+
+
 class Published(unittest.TestCase):
     def test_the_menu_says_which_are_censored(self):
         ram, found = PROFILES["128GB-1x24GB"]
         code, out, cfg, _ = run(ram, found, ["--no-start"], repos=ALL, answers="")
         self.assertEqual(code, 0, out[-3000:])
         lines = menu_lines(out)
-        self.assertEqual(len(lines), 2 + len(setup.FAMILIES) + len(setup.OWN_PATH_FAMILIES))   # (strata-nvfp4 0.2.15: DeepSeek gone upstream)
+        self.assertEqual(len(lines), 2 + len(setup.FAMILIES) + len(setup.QWEN4_GEODE_FAMILIES) + len(setup.OWN_PATH_FAMILIES))   # (strata-nvfp4 0.2.15: DeepSeek gone upstream)
         self.assertTrue(lines[0].startswith("1) Qwen3.8-Flash-Next (NVFP4, GPTQ)"), lines)
         self.assertTrue(lines[1].startswith("2) Qwen3.8-Flash-Next (NVIDIA's NVFP4)"), lines)
         for i in (0, 1):

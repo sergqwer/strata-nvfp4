@@ -23,10 +23,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLE = ROOT / "model-files.json"
+TABLE_VENUS = ROOT / "model-files-venus.json"          # strata-nvfp4 0.2.15-nvfp4.10: Agent-Venus-125BA6B NVFP4 GPTQ
 TABLE_QWEN4 = ROOT / "model-files-qwen4.json"          # strata-nvfp4 0.2.15-nvfp4.8: Qwen4-35B-A3B Geode q4i
 FAMILY = "qwen-nvfp4-gptq"
 MODEL_DIR = "models/qwen-nvfp4-gptq"
 CONFIG = "config/strata-qwen-nvfp4-gptq.json"
+LINK_FROM = 64 << 20                                   # link_same: smaller files are simply downloaded
+VENUS_FAMILY = "venus-nvfp4-gptq"
+VENUS_DIR = "models/venus-nvfp4-gptq"
+VENUS_CONFIG = "config/strata-venus-nvfp4-gptq.json"
 
 
 def drafter(root: Path = ROOT, check_only: bool = False) -> int:
@@ -143,9 +148,36 @@ def fetch_one(f: dict, root: Path, download) -> Path:
     return dst
 
 
+def link_same(root: Path, rows: list) -> None:
+    """A big file another prepared model already has here, checked (the n-gram table, 51 GB, is one file for Flash-Next and
+    Agent-Venus): a hard link instead of a second download.  Where the drive has no hard links it is downloaded."""
+    have = {}
+    for t in (TABLE, TABLE_VENUS):
+        if (root / t.name).is_file():
+            for f in load(root / t.name)["files"]:
+                p = root / f["dir"] / f["path"]
+                if f["size"] >= LINK_FROM and done(p, f["size"], f["sha256"]):
+                    have.setdefault(f["sha256"], p)
+    for f in rows:
+        dst, src = root / f["dir"] / f["path"], have.get(f["sha256"])
+        if src is None or src == dst or done(dst, f["size"], f["sha256"]):
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.unlink(missing_ok=True)
+            os.link(src, dst)
+        except OSError:
+            continue
+        mark_of(dst).write_text(f["sha256"] + "\n", encoding="utf-8")
+        print(f"  {f['path']}: the same file as {src.relative_to(root).as_posix()} (linked, not downloaded)")
+
+
 def prepare(root: Path = ROOT, table: Path = TABLE, download=None, check_only: bool = False) -> int:
-    """Download every file of one table (model-files.json: Flash-Next, model-files-qwen4.json: Qwen4) into root."""
+    """Download every file of one table (model-files.json: Flash-Next, model-files-venus.json: Agent-Venus,
+    model-files-qwen4.json: Qwen4) into root."""
     t = load(table)
+    if not check_only:
+        link_same(root, t["files"])
     todo = [f for f in t["files"] if not done(root / f["dir"] / f["path"], f["size"], f["sha256"])]
     have = len(t["files"]) - len(todo)
     total = sum(f["size"] for f in t["files"])
@@ -172,16 +204,16 @@ def prepare(root: Path = ROOT, table: Path = TABLE, download=None, check_only: b
     return 0
 
 
-def write_table(out: Path) -> None:
-    """The maintainer: model-files.json from setup.py's NVFP4_REPOS (the family's pinned files) and the image encoder
+def write_table(out: Path, family: str = FAMILY, model_dir: str = MODEL_DIR) -> None:
+    """The maintainer: model-files.json (model-files-venus.json) from setup.py's NVFP4_REPOS (the family's pinned files) and the image encoder
     setup installs (its pinned repository; size and SHA-256 from the Hub's LFS record at that revision)."""
     import urllib.request
     sys.path.insert(0, str(ROOT))
     import setup                                        # a clone: setup.py is beside tools/
-    files, why = setup.nvfp4_files(FAMILY)
+    files, why = setup.nvfp4_files(family)
     if why:
-        raise SystemExit(f"{FAMILY}: {why}")
-    rows = [{"repo": repo, "revision": rev, "path": path, "size": size, "sha256": sha, "dir": MODEL_DIR}
+        raise SystemExit(f"{family}: {why}")
+    rows = [{"repo": repo, "revision": rev, "path": path, "size": size, "sha256": sha, "dir": model_dir}
             for _comp, repo, rev, path, size, sha in files]
     base = setup.FAMILIES["qwen"]["mmproj_hf"]          # https://huggingface.co/<repo>/resolve/<revision>/
     parts = base.rstrip("/").split("/")
@@ -192,8 +224,8 @@ def write_table(out: Path) -> None:
     s = next(x for x in info["siblings"] if x["rfilename"] == setup.MMPROJ)
     rows.append({"repo": repo, "revision": info["sha"], "path": setup.MMPROJ, "size": int(s["lfs"]["size"]),
                  "sha256": s["lfs"]["sha256"], "dir": "models"})
-    table = {"family": FAMILY, "title": setup.NVFP4_FAMILIES[FAMILY]["title"],
-             "note": "tools/bundle_model.py --write from setup.py's NVFP4_REPOS: do not edit by hand", "files": rows}
+    table = {"family": family, "title": setup.NVFP4_FAMILIES[family]["title"],
+             "note": f"tools/bundle_model.py {'--write' if family == FAMILY else '--write-venus'} from setup.py's NVFP4_REPOS: do not edit by hand", "files": rows}
     out.write_text(json.dumps(table, indent=1) + "\n", encoding="utf-8")
     print(f"wrote {out}: {len(rows)} files, {sum(x['size'] for x in rows) / 1e9:.1f} GB")
 
@@ -216,12 +248,15 @@ def write_table_qwen4(out: Path) -> None:
 MODELS = {   # the menu: key -> (title, what it needs)
     "flash-next": ("Qwen3.8-Flash-Next 125B, NVFP4 GPTQ (text + pictures)",
                    "130 GB download; RTX 20-50 with 12 GB of VRAM or more, 64 GB of RAM or more"),
+    "venus": ("Agent-Venus-125BA6B, NVFP4 GPTQ: inclusionAI's agentic fine-tune of Qwen3.8-Flash-Next (text + pictures)",
+              "130 GB download (78 GB beside Flash-Next); the same PC as Flash-Next"),
     "qwen4": ("Qwen4-35B-A3B, Geode q4i",
               "44 GB download; RTX 20-50 with 6 GB of VRAM or more, 32 GB of RAM or more"),
     "qwen4-uncensored": ("Qwen4-35B-A3B, Geode q4i, uncensored (Geode's refusal mask on by default)",
                          "the same files as Qwen4-35B-A3B Geode q4i"),
 }
 ALIASES = {"flashnext": "flash-next", "qwen-nvfp4-gptq": "flash-next", "fn": "flash-next", "qwen4-geode-q4i": "qwen4",
+           "agent-venus": "venus", "venus-nvfp4-gptq": "venus",
            "qwen4-geode-q4i-uncensored": "qwen4-uncensored"}
 
 
@@ -356,12 +391,16 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="say what is there and checked; download nothing")
     ap.add_argument("--write", type=Path, metavar="FILE", help="the maintainer: write the table from setup.py")
+    ap.add_argument("--write-venus", type=Path, metavar="FILE", help="the maintainer: model-files-venus.json")
     ap.add_argument("--write-qwen4", type=Path, metavar="FILE", help="the maintainer: model-files-qwen4.json")
     ap.add_argument("--plan", action="store_true", help="Qwen4: print the flags this PC gets; download nothing")
-    ap.add_argument("model", nargs="?", help="flash-next | qwen4 | qwen4-uncensored (asked when not given)")
+    ap.add_argument("model", nargs="?", help="flash-next | venus | qwen4 | qwen4-uncensored (asked when not given)")
     a = ap.parse_args(argv)
     if a.write:
         write_table(a.write)
+        return 0
+    if a.write_venus:
+        write_table(a.write_venus, VENUS_FAMILY, VENUS_DIR)
         return 0
     if a.write_qwen4:
         write_table_qwen4(a.write_qwen4)
@@ -380,10 +419,13 @@ def main(argv=None) -> int:
     key = choose(a.model, recommended()) if not a.check or a.model else "flash-next"
     if key.startswith("qwen4"):
         return prepare_qwen4(ROOT, key == "qwen4-uncensored", check_only=a.check)
-    rc = prepare(check_only=a.check)
+    venus = key == "venus"
+    rc = prepare(table=TABLE_VENUS if venus else TABLE, check_only=a.check)
     if rc == 0 and not a.check:
         (ROOT / "config").mkdir(exist_ok=True)
-        (ROOT / "config" / "model.txt").write_text(Path(CONFIG).name + "\n", encoding="utf-8")
+        (ROOT / "config" / "model.txt").write_text(Path(VENUS_CONFIG if venus else CONFIG).name + "\n", encoding="utf-8")
+    if venus:                                       # it drafts with its own MTP layer: the drafters are Qwen's weights'
+        return rc
     if rc == 0 or a.check:                          # the model's files first: the drafter is for a model that is here
         rc = max(rc, drafter(check_only=a.check))
         rc = max(rc, tuned_mtp(check_only=a.check))

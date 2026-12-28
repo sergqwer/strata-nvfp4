@@ -4,14 +4,15 @@
 and 64 GB of RAM or more, and Qwen4-35B-A3B with Geode's q4i GPTQ pack on any RTX 20-50 card with 8 GB of VRAM and
 32 GB of RAM (6 GB with 48 GB) - text and pictures.** A fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), on upstream 0.2.15
 (its engine, server and setup; not its app or installers). Setup installs, ready-made from Hugging Face, the original
-Qwen3.8-Flash-Next in NVFP4 (our GPTQ, or NVIDIA's checkpoint converted) or Qwen4-35B-A3B Geode q4i, censored as Qwen
-ships them; an opt-in switch turns the censorship off. Upstream's GGUF models are still offered.
+Qwen3.8-Flash-Next in NVFP4 (our GPTQ, or NVIDIA's checkpoint converted), its agentic fine-tune Agent-Venus-125BA6B by
+the same GPTQ, or Qwen4-35B-A3B Geode q4i, censored as their makers ship them; for Qwen's models an opt-in switch turns
+the censorship off. Upstream's GGUF models are still offered.
 
 ## Get started
 
 Windows: download `strata-nvfp4-v<version>-windows-x64.zip` from the [latest release](https://github.com/sergqwer/strata-nvfp4/releases/latest),
-run `prepare-model.cmd` and pick the model (or name it: `prepare-model.cmd flash-next`, `qwen4` or
-`qwen4-uncensored`), then `start-server.cmd` ([its README](release/windows/README.md)). Or clone this repository and
+run `prepare-model.cmd` and pick the model (or name it: `prepare-model.cmd flash-next`, `venus`,
+`qwen4` or `qwen4-uncensored`), then `start-server.cmd` ([its README](release/windows/README.md)). Or clone this repository and
 run `START-HERE.bat` (Linux: `./setup.sh`) and choose the model there. The full steps and what the PC needs:
 [Install and run](docs/fork/INSTALL.md).
 
@@ -84,6 +85,12 @@ files by hand.
 | ISTA-DASLab IQ2_XS (`qwen`, `--model IQ2_XS`) | 85.0% | 265 | 4.2 s | 38 GiB | 48 GB | [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) |
 | ISTA-DASLab Q2_0 (`qwen`, `--model Q2_0`) | 84.1% | 256 | 3.9 s | 37 GiB | 48 GB | [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) |
 
+- **Agent-Venus-125BA6B** (`venus-nvfp4-gptq`, from 0.2.15-nvfp4.10) is
+  [inclusionAI's agentic fine-tune](https://huggingface.co/inclusionAI/Agent-Venus-125BA6B) of Flash-Next, every expert
+  NVFP4 by the same GPTQ: [Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata](https://huggingface.co/Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata).
+  It has the size, the speed and the PC requirements of `qwen-nvfp4-gptq`. It is not in the table because its accuracy
+  against its own BF16 original is not measured. It loops in long thinking more often than Flash-Next, so its config lets
+  the server end such a loop ([Install and run](docs/fork/INSTALL.md)).
 - **Accuracy:** how often the model's most likely next token is the Q8_0 model's. Measured on 5,153 tokens of code,
   docs, English and Ukrainian chats and agent transcripts, every model fed the same text. Every model ran with its
   experts on the CPU and the route tail skip off, so only the quantization differs. The Q8_0 model also has Q8_0

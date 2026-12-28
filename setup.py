@@ -30,7 +30,7 @@ engine is this fork's (its release's, or compiled from this source).  --dry-run 
 Withdrawn, an install of either keeps working: huihui-nvfp4 (0.1.41-nvfp4.3, it often loops in long thinking) and
 orca-nvfp4 (0.1.41-nvfp4.5, its abliteration made it a much weaker agent).
 
-Options: --family qwen-nvfp4-gptq|qwen-nvidia-nvfp4|qwen-nvfp4-mix|qwen-q8|qwen|swift|coder|unsloth, --uncensored on|off, --model Q2_0|IQ2_XS|IQ3_XXS|IQ3_S, --context 32768, --rope-scaling none|dynamic|linear|yarn
+Options: --family qwen-nvfp4-gptq|qwen-nvidia-nvfp4|qwen-nvfp4-mix|qwen-q8|venus-nvfp4-gptq|qwen|swift|coder|unsloth, --uncensored on|off, --model Q2_0|IQ2_XS|IQ3_XXS|IQ3_S, --context 32768, --rope-scaling none|dynamic|linear|yarn
 (--rope-scale F; past the trained 262144 the setup adds dynamic - yarn where it cannot run: several GPUs, parallel
 dialogs, 4-bit K/V - and the factor is the final context over 262144, at least 1 - an explicit --rope-scaling none
 is refused for such a context), --vision yes|no|gpu|cpu, --port
@@ -654,7 +654,7 @@ FAMILIES = {
 # huihui-ai's (298f9463) the same values; OrcaRouter's repository is gated now: Qwen's, which it fine-tunes.
 QWEN_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
 FAMILY_SAMPLING = {f: QWEN_SAMPLING for f in ("qwen-nvfp4-gptq", "qwen-nvidia-nvfp4", "qwen-nvfp4-mix", "qwen-q8",
-                                              "qwen", "unsloth", "swift", "coder", "huihui-nvfp4", "orca-nvfp4")}
+                                              "venus-nvfp4-gptq", "qwen", "unsloth", "swift", "coder", "huihui-nvfp4", "orca-nvfp4")}
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
 # own (src/qwen35; `strata` switches to it from the file's architecture).  No pack, no expert profile, no separate MTP
@@ -8676,6 +8676,7 @@ QWEN_NV_REPO = "Maximilian228/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Strata"    # nvidi
 QWEN_GPTQ_REPO = "Maximilian228/Qwen3.8-Flash-Next-NVFP4-GPTQ-Strata"     # Qwen/Qwen3.8-Flash-Next by GPTQ (this fork)
 QWEN_MIX_REPO = "Maximilian228/Qwen3.8-Flash-Next-NVFP4-Q8-Mix-Strata"    # GPTQ NVFP4 + Q8_0 in 38 layers (this fork)
 QWEN_Q8_REPO = "Maximilian228/Qwen3.8-Flash-Next-Q8_0-Strata"             # every expert Q8_0 (this fork)
+VENUS_REPO = "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata"        # inclusionAI/Agent-Venus-125BA6B by GPTQ (this fork)
 # pack: the experts pack folder (index.txt, experts.bin, dense.bin, native_experts.txt, tokenizer/); dense: the GGUF
 # with the dense weights (--native and --native-dense-gguf); ple: the FP8 n-gram table (--ple-gguf); embd: the BF16
 # token embedding (--embd-gguf); mtp: the draft head's runtime folder (experts.bin, dense.bin, dense.txt; --mtp);
@@ -8786,6 +8787,32 @@ NVFP4_REPOS = {
         },
         "profile": {},
     },
+    # 0.2.15-nvfp4.10 (uploaded 2026-12-28): a fine-tune, so the experts, the dense weights, the embedding and the MTP head
+    # are its own; the PLE table is Qwen's file (by SHA-256: nvfp4_fetch links it)
+    VENUS_REPO: {
+        "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+        "pack": {
+            "pack/dense.bin": (1538035200, "999e0d8dd1739b81081fc283183397534fd5b4985c399de840410b7f2a1c5fc8"),
+            "pack/experts.bin": (67948118016, "ce04e0aa43079a0d817b5e22b0caf0055e7cc90b1c46771d57a0f42896b23048"),
+            "pack/index.txt": (93600, "f051893ea68161f5bd2c2230a13faf6bdf71a7f02dfaeea54ed5f0f75c42115b"),
+            "pack/native_experts.txt": (1550, "ea2f724f3f29cbe55c8c671b9538069ced70a1840cf990ff75375de5cf7ad0d4"),
+            "pack/tokenizer/chat_template.jinja": (8949, "3a58c118c4c7054d66dedb5def47982055789005599e9ea1c40427f1d3a4a562"),
+            "pack/tokenizer/merges.txt": (3600844, "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9"),
+            "pack/tokenizer/token_type.json": (744960, "5088c8c298fc06af8382ddb3b76c888703ac2634e82263b97eedcc2ad202738b"),
+            "pack/tokenizer/tokenizer.json": (554, "87be2ac47d8bc7393b7435df6ccd276740019a393941a2585d5edce59f450c54"),
+            "pack/tokenizer/vocab.json": (5737005, "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4"),
+        },
+        "dense": {"venus-nvfp4-gptq-dense.gguf": (5991569984, "913691e6be2ceb40bbc942893f8abd94b25e5cd6c61aba39cf8651e60e2f4f14")},
+        "ple": {"ple-fp8.gguf": (51200246176, "37f89b8ce5a3425932763257c40229ec02723ad2ab14b4bbfc26a486f4725c9c")},
+        "embd": {"token-embd-bf16.gguf": (1271398656, "0ffe49ad0b16c1178e1a62100b7824d4f3ae8d89073a851e401ff66f9a80c113")},
+        "mtp": {
+            "mtp/dense.bin": (116099072, "1a3ef27f3f897da4f7cba1f74523d4211e24792f71281bf99ca4305772eccdc9"),
+            "mtp/dense.txt": (1880, "8773c81ebb0986e37fe94a8a9933e87be48b1fabc6889a0106bcdab179d1c2ac"),
+            "mtp/draft_vocab.bin": (235852, "25d7fd1670a2e0ec885868d1718d410a3baab03bceeacf0a156cf93ffe4e1ef4"),
+            "mtp/experts.bin": (707788800, "4a64c5a5f9a3348466f9b7305da2c45dd6999f21992eed26c6a5fb3cc51e2c92"),
+        },
+        "profile": {},
+    },
 }
 NVFP4_FAMILIES = {
     # the original Qwen3.8-Flash-Next, censored: it refuses what Qwen refuses.  This fork's GPTQ quantization of the
@@ -8828,6 +8855,18 @@ NVFP4_FAMILIES = {
                 "license": "Qwen Community License 1.0, Qwen3.8-Flash-Next's: "
                            "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
                 "sources": {c: QWEN_Q8_REPO for c in NVFP4_COMPONENTS}},
+    # 0.2.15-nvfp4.10: inclusionAI's agentic fine-tune of Qwen3.8-Flash-Next, by this fork's GPTQ like qwen-nvfp4-gptq.  On a
+    # captured 72K-token Claude Code request (sampled) its thinking repeated itself without end 3 of 12 times, Flash-Next's
+    # 0 of 6: "config" turns on the server's way out (serve/server.py "close": 0 of 12).  Not compared with its BF16 original
+    "venus-nvfp4-gptq": {"title": "Agent-Venus-125BA6B (NVFP4, GPTQ)",
+                         "by": "inclusionAI's agentic fine-tune of Qwen3.8-Flash-Next, every expert NVFP4 by GPTQ (this fork)",
+                         "about": "censored; GPTQ's size and speed; it sometimes loops in long thinking, which the server ends "
+                                  "by itself",
+                         "tag": "venus-", "name": "qwen3.8-flash-next-agent-venus",
+                         "license": "Qwen Community License 1.0, as its base model's: "
+                                    "https://huggingface.co/inclusionAI/Agent-Venus-125BA6B",
+                         "config": {"reasoning_loop_recovery": "close"},
+                         "sources": {c: VENUS_REPO for c in NVFP4_COMPONENTS}},
 }
 # upstream 0.1.44 installs the same two packs as `--family nvfp4 --model NVFP4 | NVFP4-NVIDIA` (its port of this
 # fork's NVFP4 work); here those names are this fork's families, so its commands and docs work unchanged
@@ -9492,6 +9531,12 @@ def nvfp4_install(a, family: str, gpu: dict, multi: list, cuda_tk: int, ram: flo
         cfg["uncensored"] = uncensored                 # experimental_speed_projection); a request can say otherwise
     if draft_vocab:
         cfg["draft_vocab"] = draft_vocab
+    if fam.get("config"):                              # the family's own server settings; what an earlier config says wins
+        try:
+            was = json.loads((cfg_path if cfg_path.is_file() else adopted).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, AttributeError):
+            was = None
+        cfg.update({k: was[k] if isinstance(was, dict) and k in was else v for k, v in fam["config"].items()})
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     if a.parallel is not None:

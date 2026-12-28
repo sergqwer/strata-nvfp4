@@ -64,7 +64,7 @@ class Table(unittest.TestCase):
 
     def test_the_scripts_name_it(self):
         start = (WIN / "start-server.cmd").read_text(encoding="utf-8")
-        self.assertIn(r"config\strata-qwen-nvfp4-gptq.json", start)
+        self.assertIn(r"tools\bundle_start.py", start)                            # its CONFIGS name the run configs
         self.assertIn(r"models\qwen-nvfp4-gptq\pack\experts.bin.sha256", start)   # bundle_model.py's mark
         self.assertIn(r"config\strata-nvfp4.json", start)                         # an older bundle's orca still runs
         prep = (WIN / "prepare-model.cmd").read_text(encoding="utf-8")
@@ -73,6 +73,75 @@ class Table(unittest.TestCase):
         self.assertNotIn("jpezzulli", prep)
         self.assertTrue((WIN / "requirements-model.txt").is_file())
         self.assertFalse((WIN / "config" / "strata-nvfp4.json").exists())        # orca withdrawn: not shipped
+
+
+class Venus(unittest.TestCase):
+    """0.2.15-nvfp4.10: Agent-Venus-125BA6B - setup's pinned files, a config of its own, the scripts know it."""
+    def setUp(self):
+        self.t = B.load(WIN / B.TABLE_VENUS.name)
+        self.cfg = json.loads((WIN / B.VENUS_CONFIG).read_text(encoding="utf-8"))
+
+    def test_it_is_setup_s_table(self):
+        files, why = setup.nvfp4_files(B.VENUS_FAMILY)
+        self.assertIsNone(why)
+        self.assertEqual({(f["repo"], f["revision"], f["path"], f["size"], f["sha256"]) for f in self.t["files"] if f["dir"] == B.VENUS_DIR},
+                         {(repo, rev, path, size, sha) for _c, repo, rev, path, size, sha in files})
+        flash = B.load(TABLE)["files"]
+        self.assertEqual([f for f in self.t["files"] if f["dir"] == "models"], [f for f in flash if f["dir"] == "models"])
+        shared = {f["sha256"] for f in flash if f["size"] >= 64 << 20} & {f["sha256"] for f in self.t["files"] if f["dir"] == B.VENUS_DIR}
+        self.assertEqual(shared, {f["sha256"] for f in flash if f["path"] == "ple-fp8.gguf"})    # only the n-gram table is Qwen's
+
+    def test_the_config_runs_those_files(self):
+        have, a = {f"{f['dir']}/{f['path']}" for f in self.t["files"]}, self.cfg["args"]
+        val = lambda k: a[a.index(k) + 1]                # noqa: E731
+        for flag in ("--native", "--native-dense-gguf", "--ple-gguf", "--embd-gguf"):
+            self.assertIn(val(flag), have, flag)
+        for path in (val("--pack") + "/experts.bin", val("--mtp") + "/experts.bin", self.cfg["tokenizer"] + "/vocab.json",
+                     self.cfg["vision"]["mmproj"], self.cfg["vision"]["model"]):
+            self.assertIn(path, have)
+        fam = setup.NVFP4_FAMILIES[B.VENUS_FAMILY]
+        self.assertEqual(self.cfg["model_name"], fam["name"] + "-nvfp4")
+        self.assertEqual({k: self.cfg.get(k) for k in fam["config"]}, fam["config"])
+        self.assertNotIn("--control-vector-scaled", a)     # the refusal vector was made on Qwen's weights
+        self.assertNotIn("uncensored", self.cfg)
+        flash = json.loads(CONFIG.read_text(encoding="utf-8"))["args"]
+        i = flash.index("--control-vector-scaled")
+        self.assertEqual([x.replace("venus-nvfp4-gptq", "qwen-nvfp4-gptq") for x in a], flash[:i] + flash[i + 9:])
+
+    def test_the_scripts_know_it(self):
+        import bundle_start as S
+        self.assertEqual("config/" + S.CONFIGS["venus"][0], B.VENUS_CONFIG)
+        self.assertEqual(S.CONFIGS["venus"][2], B.VENUS_DIR + "/pack/experts.bin.sha256")
+        self.assertEqual(set(S.CONFIGS), set(B.MODELS))
+        self.assertEqual(B.choose("agent-venus", "flash-next"), "venus")
+        start = (WIN / "start-server.cmd").read_text(encoding="utf-8")
+        self.assertIn(r"models\venus-nvfp4-gptq\pack\experts.bin.sha256", start)
+        first = {x.split()[0].lower() for x in start.splitlines() if x.strip()}
+        self.assertFalse([x for x in first if x.startswith("ode.exe")])       # a comment line broken in two ran as a command
+
+    def test_a_shared_file_is_linked_not_downloaded(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, big, own = Path(d), b"P" * 1000, b"V" * 10
+            sha = lambda x: hashlib.sha256(x).hexdigest()    # noqa: E731
+            row = lambda path, data, size, where: {"repo": "o/m", "revision": "1" * 40, "path": path, "size": size, "sha256": sha(data), "dir": where}   # noqa: E731
+            for name, where, rows in ((B.TABLE.name, "models/a", [("ple.gguf", big)]), (B.TABLE_VENUS.name, "models/b", [("ple.gguf", big), ("own.bin", own)])):
+                (root / name).write_text(json.dumps({"family": "x", "title": "X", "files": [row(p, x, len(x), where) for p, x in rows]}))
+            calls = []
+
+            def download(repo_id, filename, revision, local_dir):
+                calls.append((Path(local_dir).name, filename))
+                dst = Path(local_dir) / filename
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes({"ple.gguf": big, "own.bin": own}[filename])
+                return str(dst)
+            limit = B.LINK_FROM
+            self.addCleanup(setattr, B, "LINK_FROM", limit)
+            B.LINK_FROM = 500
+            self.assertEqual(B.prepare(root, root / B.TABLE.name, download=download), 0)
+            self.assertEqual(B.prepare(root, root / B.TABLE_VENUS.name, download=download), 0)
+            self.assertEqual(calls, [("a", "ple.gguf"), ("b", "own.bin")])
+            self.assertTrue((root / "models/a/ple.gguf").samefile(root / "models/b/ple.gguf"))
+            self.assertEqual(B.prepare(root, root / B.TABLE_VENUS.name, check_only=True), 0)
 
 
 class Download(unittest.TestCase):

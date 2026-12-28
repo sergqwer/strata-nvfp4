@@ -4,6 +4,23 @@ Every release of Strata NVFP4, the newest first. Each version links to its GitHu
 changed in it; [docs/NVFP4.md](docs/NVFP4.md) has the measurements behind each one. Back to the
 [README](README.md); this page replaces its What's new list.
 
+## 0.2.15-nvfp4.10
+
+Released 2026-12-28: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.10).
+
+- **New model: Agent-Venus-125BA6B in NVFP4 by our GPTQ (0.2.15-nvfp4.10).** inclusionAI's agentic fine-tune of
+  Qwen3.8-Flash-Next, with Flash-Next's size, speed and PC requirements. `prepare-model.cmd venus` in the release folder, or
+  setup's `--family venus-nvfp4-gptq`, downloads [Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata](https://huggingface.co/Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata):
+  129.7 GB, or 78 GB beside Flash-Next (the n-gram table is the same file). Its accuracy against the BF16 original is not
+  measured.
+- **A way out of endless thinking: `"reasoning_loop_recovery": "close"`.** When the thinking repeats the same passages, the
+  server ends it and the model goes on to its answer or tool call. On a real 72K-token Claude Code request Agent-Venus got
+  stuck in 3 of 12 runs without it and in 0 of 12 with it. On for Agent-Venus, off for the other models unless you add it to
+  the run config ([Install and run](docs/fork/INSTALL.md)).
+- **`start-server.cmd`** no longer prints an error about `ode.exe` at each start (a comment line was broken in two).
+- **Flash-Next and Qwen4 unchanged;** the engines are built from the same source as 0.2.15-nvfp4.9's.
+- **Update:** close the server and run `update.cmd` (`UPDATE.bat` in a clone). No new files for the models you have.
+
 ## 0.2.15-nvfp4.9
 
 Released 2026-12-06: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.9).

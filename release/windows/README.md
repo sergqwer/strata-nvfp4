@@ -1,14 +1,16 @@
 # Strata NVFP4 — ready-made engine for Windows
 
-Two models, text and pictures, each on one GeForce RTX 20, 30, 40 or 50 card:
+Three models, text and pictures, each on one GeForce RTX 20, 30, 40 or 50 card:
 
 - **Qwen3.8-Flash-Next** (125B hybrid MoE), the original model with every expert NVFP4 by this fork's GPTQ: 12 GB of
   VRAM or more and 64 GB of RAM or more (the sections below until *Qwen4-35B-A3B Geode q4i*);
+- **Agent-Venus-125BA6B**, inclusionAI's agentic fine-tune of Flash-Next, the same way: the same PC, size and speed (see
+  [Agent-Venus-125BA6B](#agent-venus-125ba6b));
 - **Qwen4-35B-A3B Geode q4i** (35B MoE, 3B active) with Geode's q4i GPTQ pack: 8 GB of VRAM and 32 GB of RAM, or 6 GB and 48 GB (see [Qwen4-35B-A3B Geode q4i](#qwen4-35b-a3b-geode-q4i)).
 
-`prepare-model.cmd` asks which (or `prepare-model.cmd flash-next | qwen4 | qwen4-uncensored`); `start-server.cmd`
-starts the one prepared last (`start-server.cmd qwen4`, `flash-next`, ... picks one; `--pick` asks). Both are censored
-as Qwen ships them; a switch turns that off (see Censorship).
+`prepare-model.cmd` asks which (or `prepare-model.cmd flash-next | venus | qwen4 | qwen4-uncensored`); `start-server.cmd`
+starts the one prepared last (`start-server.cmd qwen4`, `flash-next`, ... picks one; `--pick` asks). All are censored as
+their makers ship them; for Qwen's two a switch turns that off (see Censorship).
 Source, measurements and how it works: https://github.com/sergqwer/strata-nvfp4
 
 ## What you need
@@ -78,6 +80,18 @@ It sends the key only while the server answers and nothing while the page sits i
 when idle; only a chat you send wakes it. What the new interface leaves out here: downloading, loading, tuning and
 serving models (that is `prepare-model.cmd` and `start-server.cmd`), updating (`update.cmd`), sharing on the network
 and the coding agent (not part of this release). It listens on 127.0.0.1 only.
+
+## Agent-Venus-125BA6B
+
+`prepare-model.cmd venus` downloads [Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata](https://huggingface.co/Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata)
+(129.7 GB into `models\venus-nvfp4-gptq`, each file checked against its SHA-256; 78 GB when Flash-Next is here, because
+the n-gram table is the same file and is linked). `start-server.cmd venus` starts it with
+`config\strata-venus-nvfp4-gptq.json`; lower `--max-context` there on a smaller card, as in the table above. It drafts with
+its own MTP layer.
+
+It sometimes repeats itself without end in long thinking. `"reasoning_loop_recovery": "close"` in its config makes the
+server notice that, end the thinking and let the model answer; `false` turns it off. Its accuracy against the BF16 original
+is not measured. License: Qwen Community License 1.0.
 
 ## Qwen4-35B-A3B Geode q4i
 

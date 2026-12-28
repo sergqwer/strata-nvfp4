@@ -1,0 +1,143 @@
+{
+ "family": "venus-nvfp4-gptq",
+ "title": "Agent-Venus-125BA6B (NVFP4, GPTQ)",
+ "note": "tools/bundle_model.py --write-venus from setup.py's NVFP4_REPOS: do not edit by hand",
+ "files": [
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "pack/dense.bin",
+   "size": 1538035200,
+   "sha256": "999e0d8dd1739b81081fc283183397534fd5b4985c399de840410b7f2a1c5fc8",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "pack/experts.bin",
+   "size": 67948118016,
+   "sha256": "ce04e0aa43079a0d817b5e22b0caf0055e7cc90b1c46771d57a0f42896b23048",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "pack/index.txt",
+   "size": 93600,
+   "sha256": "f051893ea68161f5bd2c2230a13faf6bdf71a7f02dfaeea54ed5f0f75c42115b",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "pack/native_experts.txt",
+   "size": 1550,
+   "sha256": "ea2f724f3f29cbe55c8c671b9538069ced70a1840cf990ff75375de5cf7ad0d4",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "pack/tokenizer/chat_template.jinja",
+   "size": 8949,
+   "sha256": "3a58c118c4c7054d66dedb5def47982055789005599e9ea1c40427f1d3a4a562",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "pack/tokenizer/merges.txt",
+   "size": 3600844,
+   "sha256": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "pack/tokenizer/token_type.json",
+   "size": 744960,
+   "sha256": "5088c8c298fc06af8382ddb3b76c888703ac2634e82263b97eedcc2ad202738b",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "pack/tokenizer/tokenizer.json",
+   "size": 554,
+   "sha256": "87be2ac47d8bc7393b7435df6ccd276740019a393941a2585d5edce59f450c54",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "pack/tokenizer/vocab.json",
+   "size": 5737005,
+   "sha256": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "venus-nvfp4-gptq-dense.gguf",
+   "size": 5991569984,
+   "sha256": "913691e6be2ceb40bbc942893f8abd94b25e5cd6c61aba39cf8651e60e2f4f14",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "ple-fp8.gguf",
+   "size": 51200246176,
+   "sha256": "37f89b8ce5a3425932763257c40229ec02723ad2ab14b4bbfc26a486f4725c9c",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "token-embd-bf16.gguf",
+   "size": 1271398656,
+   "sha256": "0ffe49ad0b16c1178e1a62100b7824d4f3ae8d89073a851e401ff66f9a80c113",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "mtp/dense.bin",
+   "size": 116099072,
+   "sha256": "1a3ef27f3f897da4f7cba1f74523d4211e24792f71281bf99ca4305772eccdc9",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "mtp/dense.txt",
+   "size": 1880,
+   "sha256": "8773c81ebb0986e37fe94a8a9933e87be48b1fabc6889a0106bcdab179d1c2ac",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "mtp/draft_vocab.bin",
+   "size": 235852,
+   "sha256": "25d7fd1670a2e0ec885868d1718d410a3baab03bceeacf0a156cf93ffe4e1ef4",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata",
+   "revision": "ba1a50c796ba6846a9b9ff30517b44de2c4458d7",
+   "path": "mtp/experts.bin",
+   "size": 707788800,
+   "sha256": "4a64c5a5f9a3348466f9b7305da2c45dd6999f21992eed26c6a5fb3cc51e2c92",
+   "dir": "models/venus-nvfp4-gptq"
+  },
+  {
+   "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+   "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
+   "path": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+   "size": 907543008,
+   "sha256": "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0",
+   "dir": "models"
+  }
+ ]
+}

@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import sys
 import tempfile
 import types
@@ -140,11 +141,11 @@ class Choice(unittest.TestCase):
         self.assertEqual(code, 0, out[-3000:])
         self.assertIn("Which model? [1]", asked[0])
         menu = out[out.index("=== Step 2"):out.index("[ok] model:")]
-        lines = [x.strip() for x in menu.splitlines() if x.strip()[:2] in {f"{i})" for i in range(1, 10)}]
+        lines = [x.strip() for x in menu.splitlines() if re.match(r"\d+\) ", x.strip())]
         self.assertTrue(lines[0].startswith("1) Qwen3.8-Flash-Next (NVFP4, GPTQ)"), lines)
         self.assertTrue(lines[1].startswith("2) Qwen3.8-Flash-Next (NVIDIA's NVFP4)"), lines)
         self.assertTrue(lines[2].startswith("3) Qwen3.8-Flash-Next "), lines)
-        self.assertEqual(len(lines), 2 + len(setup.FAMILIES) + len(setup.OWN_PATH_FAMILIES))   # (strata-nvfp4 0.2.15: DeepSeek gone upstream)   # + upstream's Qwen3.6
+        self.assertEqual(len(lines), 2 + len(setup.FAMILIES) + len(setup.QWEN4_GEODE_FAMILIES) + len(setup.OWN_PATH_FAMILIES))   # (strata-nvfp4 0.2.15: DeepSeek gone upstream)   # + upstream's Qwen3.6
         self.assertNotIn("Huihui", menu)                                  # withdrawn
         self.assertNotIn("OrcaRouter", menu)                              # withdrawn
         self.assertEqual(cfg["model_name"], "qwen3.8-flash-next-gptq-nvfp4")
@@ -353,7 +354,7 @@ class Requirements(unittest.TestCase):
         code, out, _, _ = run(ram, found, ["--family", "qwen-nvfp4-gptq", "--no-start"],
                               extra=[mock.patch.object(setup, "free_gb", lambda p: 100.0)])
         self.assertEqual(code, 1)
-        self.assertRegex(out, r"not enough free disk space in .*: need ~12[0-9] GB")
+        self.assertRegex(out, r"not enough free disk space in .*: need ~13[0-9] GB")
 
 
 class Files(unittest.TestCase):
@@ -531,7 +532,8 @@ class DryRun(unittest.TestCase):
                 self.assertIsNone(cfg)
                 self.assertIn("Plan (--dry-run: nothing is downloaded, installed or written):", out)
                 for line in ("pack     9 file(s), 69.5 GB", "ple      1 file(s), 51.2 GB", "profile  data/expert-profile.bin",
-                             "images   mmproj-Qwen3.8-Flash-Next-BF16.gguf from ISTA-DASLab", "disk     ~130 GB more",
+                             "images   mmproj-Qwen3.8-Flash-Next-BF16.gguf from ISTA-DASLab",
+                             f"disk     ~{131 if 'drafter  DFlash2' in out else 130} GB more",
                              f"engine   {setup.PREBUILT_ASSET} from sergqwer/strata-nvfp4's release" if setup.WIN else
                              "engine   compiled from this source (sergqwer/strata-nvfp4 publishes"):
                     self.assertIn(line, out)
@@ -590,7 +592,7 @@ class DryRun(unittest.TestCase):
         self.assertEqual(code, 0, out[-3000:])
         self.assertIn("ple      1 file(s), 51.2 GB", out)
         self.assertIn("(1 linked from another model's copy)", out)
-        self.assertIn("disk     ~78 GB more", out)        # 130 less the 51.2 GB linked
+        self.assertIn("disk     ~79 GB more", out)        # 130 less the 51.2 GB linked
 
     def test_only_for_the_nvfp4_models(self):
         ram, found = PROFILES["128GB-1x24GB"]

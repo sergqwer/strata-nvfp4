@@ -3,6 +3,9 @@ setlocal
 rem Downloads a model ready-made into models\ - asked which, or named:
 rem   prepare-model.cmd flash-next        Qwen3.8-Flash-Next 125B, every expert NVFP4 by this fork's GPTQ
 rem                                       (Maximilian228/Qwen3.8-Flash-Next-NVFP4-GPTQ-Strata) + the image encoder, ~130 GB
+rem   prepare-model.cmd venus             Agent-Venus-125BA6B, inclusionAI's agentic fine-tune of Flash-Next, the same way
+rem                                       (Maximilian228/Agent-Venus-125BA6B-NVFP4-GPTQ-Strata), ~130 GB, 78 GB beside
+rem                                       Flash-Next (they share the n-gram table)
 rem   prepare-model.cmd qwen4             Qwen4-35B-A3B with Geode's q4i GPTQ pack
 rem                                       (Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata), ~44 GB; the run config is made
 rem                                       for this PC's card and RAM (tools\bundle_model.py --plan shows it)

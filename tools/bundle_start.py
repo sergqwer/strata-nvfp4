@@ -5,6 +5,7 @@
     start-server.cmd qwen4                 Qwen4-35B-A3B Geode q4i (censored by default)
     start-server.cmd qwen4-uncensored      the same model, Geode's refusal mask on by default
     start-server.cmd flash-next            Qwen3.8-Flash-Next (NVFP4 GPTQ)
+    start-server.cmd venus                 Agent-Venus-125BA6B (NVFP4 GPTQ)
     start-server.cmd --pick                ask, even when one was chosen before
 
 Every other argument goes to serve.server (e.g. --port 9000).  The choice is remembered in config\\model.txt.
@@ -24,8 +25,10 @@ CONFIGS = {   # key -> (run config, title, file that says the model is prepared)
                          "models/qwen4-geode-q4i/pack/experts.bin.sha256"),
     "flash-next": ("strata-qwen-nvfp4-gptq.json", "Qwen3.8-Flash-Next 125B (NVFP4 GPTQ)",
                    "models/qwen-nvfp4-gptq/pack/experts.bin.sha256"),
+    "venus": ("strata-venus-nvfp4-gptq.json", "Agent-Venus-125BA6B (NVFP4 GPTQ)",
+              "models/venus-nvfp4-gptq/pack/experts.bin.sha256"),
 }
-ALIASES = {"flashnext": "flash-next", "fn": "flash-next", "qwen4-geode-q4i": "qwen4",
+ALIASES = {"flashnext": "flash-next", "fn": "flash-next", "qwen4-geode-q4i": "qwen4", "agent-venus": "venus",
            "qwen4-geode-q4i-uncensored": "qwen4-uncensored"}
 
 
