@@ -284,8 +284,10 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 # whole reasoning again from the checkpoint before it.  The server's own key in `sampling`, never a client's.
 HOLD_KEY = "_strata_hold"
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
-# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# "reasoning_loop_recovery": "close" (fork) closes the thinking with the budget's wrap-up and lets the model answer - out of
+# four real loops of Agent-Venus it got out 12 times of 12, "recover" 3 of 12, the same as doing nothing.
+# "stop" ends the reply there; "recover" (or true) goes on from the same output with the
+# low-effort instruction in place of the xhigh one.  All off by default.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 LOW_EFFORT = EFFORT_TEXT["low"]
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
@@ -6780,6 +6782,7 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        loop_close = False                                      # fork: "close" ends the thinking there, not the reply
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         literals, relit = 0, False                      # EOS literal: stop ids written as text; this pass ended on one
@@ -7045,6 +7048,9 @@ class Service:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
+                                        if self.reasoning_loop_recovery == "close":
+                                            loop_close = wrap = True     # fork: as at a reached thinking budget
+                                            break
                                         if not emb:              # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
@@ -7195,7 +7201,17 @@ class Service:
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
-                        if wrap and stray_close:
+                        if loop_close:
+                            recovery_count, loop_close = recovery_count + 1, False
+                            with self.status_lock:
+                                st["reasoning_recoveries"] = recovery_count
+                            if trace is not None:
+                                trace["reasoning_recoveries"] = recovery_count
+                                trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                            print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
+                                  f"{n} tokens: closing it and going on to the answer (reasoning_loop_recovery: "
+                                  "\"close\")", flush=True)
+                        elif wrap and stray_close:
                             stray_close = False
                         elif wrap:
                             print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
@@ -11102,11 +11118,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "close" | "stop" | "recover" (true)
     if recovery is True:
         recovery = "recover"
-    if recovery is not False and recovery not in ("stop", "recover"):
-        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
+    if recovery is not False and recovery not in ("close", "stop", "recover"):
+        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"close\", \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)

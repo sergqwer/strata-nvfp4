@@ -1,7 +1,7 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, REASONING_WRAP_UP,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -136,6 +136,46 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertLess(events[-1][1]['completion_tokens'], 5000)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+
+    def close_case(self, scripts, ids=None, max_new=40000, thinking=True):
+        engine = RecordingEngine(self.tok, scripts)
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = "close"
+        request = {'temperature': .2, 'presence_penalty': 0}
+        events = list(service.run(self.ids if ids is None else ids, thinking, [], max_new, request, threading.Event()))
+        text = {k: ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == k) for k in ('reasoning', 'content')}
+        return engine, service, events[-1][1], text
+
+    def test_close_mode_ends_the_thinking_and_answers(self):
+        """fork: the prompt and the output so far stay as they are, the wrap-up follows, the sampling is not touched."""
+        engine, service, done, text = self.close_case([self.loop, 'Complete solution.'])
+        self.assertEqual(len(engine.calls), 2)
+        first, second = self.tok.decode(engine.calls[0][0]), self.tok.decode(engine.calls[1][0])
+        self.assertTrue(second.startswith(first))
+        self.assertTrue(second.endswith(REASONING_WRAP_UP))
+        self.assertTrue(self.loop.startswith(second[len(first):-len(REASONING_WRAP_UP)]))
+        self.assertEqual(engine.sampling_calls[1], engine.sampling_calls[0])
+        self.assertEqual((text['content'], done['finish'], done['reasoning_recoveries']), ('Complete solution.', 'stop', 1))
+        self.assertNotIn('</think>', text['reasoning'])
+        self.assertGreaterEqual(service.history[-1]['reasoning_repeat_coverage'], .25)
+        self.assertLessEqual(done['completion_tokens'], 40000)
+
+    def test_close_mode_needs_no_effort_sentence(self):
+        ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n<|im_start|>assistant\n<think>\n', parse_special=True)
+        engine, _, done, text = self.close_case([self.loop, 'Complete solution.'], ids)
+        self.assertEqual((len(engine.calls), text['content'], done['reasoning_recoveries']), (2, 'Complete solution.', 1))
+
+    def test_close_mode_leaves_new_thinking_and_repeated_answers_alone(self):
+        fresh = ' '.join(str(i) for i in range(4000)) + '\n</think>\n\nComplete solution.'
+        engine, _, done, text = self.close_case([fresh])
+        self.assertEqual((len(engine.calls), text['content'], done['reasoning_recoveries']), (1, 'Complete solution.', 0))
+        engine, _, done, _ = self.close_case([self.whole], thinking=False)
+        self.assertEqual((len(engine.calls), done['reasoning_recoveries']), (1, 0))
+
+    def test_close_mode_never_extends_the_output_limit(self):
+        engine, _, done, _ = self.close_case([self.loop, self.loop], max_new=16384)
+        self.assertEqual((done['finish'], done['completion_tokens']), ('length', 16384))
 
     def test_disabled_is_one_pass(self):
         engine, events = self.run_case(False)
