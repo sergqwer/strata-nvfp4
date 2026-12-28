@@ -340,6 +340,35 @@ $("unload-btn").onclick = async () => {
   }
 };
 
+// ------------------------------------------------------------------ Pause / Resume (POST /v1/pause)
+// The engine stops between two tokens and its expert cache's VRAM is free for another program; Resume (or an hour) goes on.
+let pauseOp = false;
+function pauseButton(live) {
+  const p = live.pause, on = Boolean(p && p.paused), btn = $("pause-btn");
+  btn.hidden = !p || live.state === "unloaded" || Boolean(modelOp);
+  btn.disabled = pauseOp;
+  btn.textContent = on ? tr("pause.resume", "Resume") : tr("pause.pause", "Pause");
+  btn.title = on ? tr("pause.resumeTitle", "Take the GPU memory back and go on from the same token")
+                 : tr("pause.pauseTitle", "Stop between two tokens and free most of the GPU memory for another program");
+}
+$("pause-btn").onclick = async () => {
+  const p = lastMetrics && lastMetrics.live && lastMetrics.live.pause;
+  if (pauseOp || !p) return;
+  pauseOp = true;
+  $("pause-btn").disabled = true;
+  try {
+    const r = await fetch("v1/pause", {method: "POST", headers: headers(true), body: JSON.stringify(p.paused ? {ttl_s: 0} : {ttl_s: 3600, release: true})});
+    const body = await r.json();
+    if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
+    if (body.status === "ok") lastMetrics.live.pause = body;
+  } catch (e) {
+    toast("error", tr("pause.failed", "Pause failed"), e.message);
+  } finally {
+    pauseOp = false;
+    render(lastMetrics);
+  }
+};
+
 function render(m) {
   const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
   const last = (m.requests || [])[0];
@@ -365,7 +394,12 @@ function render(m) {
     setPill("idle", tr("pill.idle", "Idle"));
   }
   modelButton(live);
+  pauseButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
+  if (!modelOp && live.pause && live.pause.paused) {
+    setPill("queued", live.pause.waiting_for_vram ? tr("pill.waitVram", "Waiting for VRAM")
+                                                  : tr("pill.paused", "Paused · {gb} GB of VRAM free", {gb: fmt((live.pause.vram_free_mib || 0) / 1024, 1)}));
+  }
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "monitor") renderGpus(m.gpus);
@@ -456,6 +490,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     label = "Unloading";
     delete prog.dataset.tone;
     detail = "Freeing the GPU.";
+  } else if (live.pause && live.pause.paused) {
+    label = live.pause.waiting_for_vram ? "Waiting for VRAM another program holds" : "Paused";
+    delete prog.dataset.tone;
+    detail = `${fmt(live.pause.released_mib / 1024, 1)} GB given back · goes on by itself in ${Math.ceil(live.pause.left_s / 60)} min`;
   } else if (live.state === "reading") {
     label = "Reading prompt";
     prog.dataset.tone = "info";

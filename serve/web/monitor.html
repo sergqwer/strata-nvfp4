@@ -16,7 +16,7 @@ header{height:70px;padding:0 32px;display:flex;align-items:center;justify-conten
 <body>
 <header><div class="brand">Strata <span>Local inference</span></div><div class="controls"><button id="key">API key</button><button id="theme" aria-label="Switch color theme">Light / dark</button></div></header>
 <main>
-<div class="top"><div><h1>API Monitor</h1><p class="sub">Model status and every request, in one place.</p></div><div class="controls"><button id="load" class="primary" disabled>Load model</button><button id="unload" disabled>Unload model</button></div></div>
+<div class="top"><div><h1>API Monitor</h1><p class="sub">Model status and every request, in one place.</p></div><div class="controls"><button id="load" class="primary" disabled>Load model</button><button id="pause" title="Stops between two tokens and frees most of the GPU memory for another program; replies go on where they stopped" disabled>Pause, free VRAM</button><button id="unload" disabled>Unload model</button></div></div>
 <div id="error" class="notice" role="status" hidden></div>
 <form id="auth" class="panel" hidden><label for="api-key">API key</label><input id="api-key" type="password" autocomplete="off" placeholder="Only needed if the server has a key"><button class="primary">Connect</button></form>
 <div class="cards">

@@ -254,6 +254,9 @@ public:
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
 
+    /// Called before every chunk on the thread that runs the prompt, with nothing of this stage in flight on the host: a pause
+    /// (POST /v1/pause) waits here.
+    std::function<void()> at_chunk;
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
     /// The first stage only, checked before every chunk but the first: true ends the run there as if the prompt

@@ -100,11 +100,28 @@ async function refresh() {
     const last = records.find(r => !active(r));
     text("wall", last ? seconds(last.wallclock_s) : "—"); text("speed", speed(averageDecodeSpeed(records.filter(r => !active(r)))));
     $("load").disabled = operating || Boolean(inflight) || status.loaded; $("unload").disabled = operating || Boolean(inflight) || !status.loaded;
+    showPause(status);
     list(); if (selected) await showDetail();
     text("updated", `Live · updated ${new Date().toLocaleTimeString()}`);
     if (!operating) notice(actionError);
-  } catch (error) { notice(error.message); text("updated", "Disconnected · retrying"); $("load").disabled = $("unload").disabled = true; }
+  } catch (error) { notice(error.message); text("updated", "Disconnected · retrying"); $("load").disabled = $("unload").disabled = $("pause").disabled = true; }
 }
+// POST /v1/pause: the engine stops between two tokens, gives its expert cache's VRAM back, and goes on when told (or after an hour)
+function showPause(status) {
+  const p = status.pause, on = Boolean(p?.paused);
+  $("pause").hidden = !p; $("pause").disabled = operating || !status.loaded;
+  text("pause", on ? "Resume" : "Pause, free VRAM");
+  if (!on) return;
+  text("loaded", p.waiting_for_vram ? "Waiting for VRAM" : "Paused");
+  text("active", `${(p.released_mib / 1024).toFixed(1)} GiB of VRAM freed · resumes by itself in ${Math.ceil(p.left_s / 60)} min`);
+}
+$("pause").onclick = async () => {
+  const on = Boolean(state?.pause?.paused);
+  actionError = ""; operating = true; $("pause").disabled = true; text("loaded", on ? "Resuming…" : "Pausing…");
+  try { await api("/v1/pause", on ? {ttl_s: 0} : {ttl_s: 3600, release: true}); notice(""); }
+  catch (error) { actionError = error.message; notice(actionError); }
+  finally { operating = false; await refresh(); }
+};
 async function control(load) {
   actionError = "";
   operating = true; $("load").disabled = $("unload").disabled = true;

@@ -106,6 +106,24 @@ class Route(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(self.engine.calls, [4000, None])
 
+    def test_pause(self):
+        """POST /v1/pause: the engine's own call, whether a request runs or not; /v1/status shows it."""
+        calls = []
+        state = {"paused": True, "left_s": 5.0, "released_mib": 24190, "vram_free_mib": 25000, "waiting_for_vram": False}
+        self.engine.pause = lambda ms, release=False: calls.append((ms, release)) or {**state, "holding": True}
+        self.engine.pause_state = lambda: state
+        self.engine.loaded = True
+        with self.svc.fifo:                                   # a request is running: a pause does not wait for it
+            code, body = self.request("/v1/pause", {"ttl_s": 5, "release": True})
+        self.assertEqual((code, body["status"], body["released_mib"], body["holding"]), (200, "ok", 24190, True))
+        self.assertEqual(self.request("/v1/status")[1]["pause"], state)
+        self.assertEqual(self.request("/v1/pause", {"ttl_s": 0})[0], 200)
+        self.assertEqual(calls, [(5000, True), (0, False)])
+        for bad in ({}, {"ttl_s": -1}, {"ttl_s": 3601}, {"ttl_s": True}, {"ttl_s": "5"}, {"ttl_s": 5, "release": 1}):
+            self.assertEqual(self.request("/v1/pause", bad)[0], 400, bad)
+        self.assertEqual(self.request("/v1/pause", {"ttl_s": 5}, {"Origin": "https://other.example"})[0], 403)
+        self.assertEqual(len(calls), 2)
+
     def test_bad_input_busy_and_foreign_pages(self):
         self.engine.loaded = True
         for bad in ({"reserve_mib": -1}, {"reserve_mib": "8 GiB"}, {"reserve_mib": True}, {"reserve_mib": 1.5}):

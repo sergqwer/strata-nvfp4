@@ -5497,6 +5497,7 @@ class SilentEngine(unittest.TestCase):
         engine.proc.poll.return_value = None
         engine.lines, engine.can_stop, engine.max_context = queue.Queue(), can_stop, 4096
         engine.silence_s, engine.log_path = silence, None
+        engine.pause_ready = threading.Event()
         return engine
 
     def later(self, engine, delay, *lines):
@@ -5533,6 +5534,39 @@ class SilentEngine(unittest.TestCase):
                 f.write("strata verify trace: dump\n" * 1500)
             engine.proc.poll.return_value = -6
             self.assertIn("a hang it caught", engine.death_note())
+
+    def test_a_pause_stops_the_silence_limits(self):
+        # POST /v1/pause: the engine is quiet on purpose, so a request that waits through it is not called frozen
+        engine = self.bare(0.3)
+        t0 = engine.engine_clock()
+        engine._pause_line("BPAUSE 700 ms released=24190 free=25000 waiting=0")
+        time.sleep(0.2)
+        self.assertLess(engine.engine_clock() - t0, 0.1)
+        st = engine.pause_state()
+        self.assertTrue(st["paused"])
+        self.assertEqual((st["released_mib"], st["vram_free_mib"], st["waiting_for_vram"]), (24190, 25000, False))
+        gen = engine.generate([1, 2, 3], 8, {}, threading.Event())
+        t1 = time.monotonic()
+        with self.assertRaisesRegex(EngineDied, "said nothing"):   # (EngineSilent)
+            for _ in gen:
+                pass
+        self.assertGreater(time.monotonic() - t1, 0.7)            # the 0.5 s left of the pause did not count, the 0.3 s after it did
+        self.assertFalse(engine.pause_state()["paused"])
+
+    def test_a_pause_is_resumed_and_extended(self):
+        engine = self.bare(0.3)
+        engine.pause_total = 0.0
+        t0, m0 = engine.engine_clock(), time.monotonic()
+        engine._pause_line("BPAUSE 60000 ms released=10 free=1 waiting=0")
+        time.sleep(0.15)
+        engine._pause_line("BPAUSE 60000 ms released=10 free=1 waiting=1")   # another line: the first span is kept
+        time.sleep(0.15)
+        engine._pause_line("BPAUSE 0 ms released=0 free=1 waiting=0")
+        self.assertFalse(engine.pause_state()["paused"])
+        time.sleep(0.1)
+        self.assertAlmostEqual((time.monotonic() - m0) - (engine.engine_clock() - t0), 0.3, delta=0.08)
+        engine._pause_line("BPAUSE junk")                                    # never raises in the pump
+        engine._pause_line("BPAUSE")
 
     def test_death_note_shows_the_gpu_codes_own_last_words(self):
         # #43: the kernels end the engine with "<kernel>: <CUDA error>", a line that does not start with "strata"

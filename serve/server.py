@@ -1129,6 +1129,9 @@ class StrataEngine:
     (`temperature=F top_p=F top_k=N seed=N`, the engine's own spelling).  An absent temperature keeps the
     engine's default, which is greedy; `temperature=0` means the same thing, so it is not forwarded.
     """
+    # POST /v1/pause: the last pause (monotonic start, end), the time of the ones before it, what the engine said of it
+    pause_span, pause_total, pause_info = (0.0, 0.0), 0.0, {}
+    pause_lock = threading.Lock()        # one BPAUSE exchange at a time
     silence_s = ENGINE_SILENCE_S         # #481: main() sets the config's engine_silence_s (survives restart())
     silent_note = None                   # #481: why the server ended a silent engine (death_note says it)
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
@@ -1374,6 +1377,7 @@ class StrataEngine:
         # `ctl` belongs to the requests - but an answer left in `lines` would be eaten by the streaming request.
         self.pause_ans: str | None = None
         self.pause_ready = threading.Event()
+        self.pause_span, self.pause_total, self.pause_info = (0.0, 0.0), 0.0, {}
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
@@ -1474,8 +1478,7 @@ class StrataEngine:
                 except (IndexError, ValueError):
                     pass
             if line.startswith("BPAUSE "):              # the pause's answer: not a request's line (#39)
-                self.pause_ans = line
-                self.pause_ready.set()
+                self._pause_line(line)
                 continue
             lines.put(line)
         if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
@@ -1483,8 +1486,9 @@ class StrataEngine:
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
         lines.put(None)
-        self.pause_ans = None
-        self.pause_ready.set()               # a pause that is waiting learns the engine is gone
+        if self.proc is proc:
+            self.pause_ans, self.pause_span = None, (0.0, 0.0)
+            self.pause_ready.set()           # a pause that is waiting learns the engine is gone
         for q in slot_q:
             q.put(None)
 
@@ -1646,25 +1650,55 @@ class StrataEngine:
         with self._exclusive_control():
             return self._vram(reserve_mib, timeout)
 
-    def pause(self, ttl_ms: int, timeout: float = 30.0) -> dict:
-        """BPAUSE (the owner's decode pause): `BPAUSE <ttl_ms>` read between the batch windows (the engine's read
-        loops dispatch it even while slots stream, 1.12): the windows freeze for that long so a VRAM/VENC lands;
-        0 resumes now.  The engine's TTL is the safety valve.  -> {"pause_ms": ...}."""
+    PAUSE_WAIT_S = 60.0                                  # how long POST /v1/pause waits for the engine's next stopping point
+
+    def pause(self, ttl_ms: int, release: bool = False, timeout: float | None = None) -> dict:
+        """`BPAUSE <ttl_ms> <release>`: no window and no prompt chunk starts for that long (0: go on now); with `release` the
+        engine gives its expert cache's VRAM back meanwhile and refills it before it goes on.  The engine answers once the
+        pause holds: between two windows, or at the prompt's next chunk.  -> pause_state(), "holding" False when that has
+        not come within `timeout` (it holds from then on all the same)."""
         # No _exclusive_control here on purpose (issue #39): `ctl` belongs to the requests, so under it a pause
         # written during a request reached the engine only AFTER the request ended.  The pump delivers the
         # engine's answer in pause_ready, so this exchange needs no ctl (wlock inside _send is a different lock).
-        if not self.alive():
-            raise EngineDied("the engine is not running")
-        self.pause_ready.clear()                     # only the answer to THIS line counts
-        self._send(f"BPAUSE {int(ttl_ms)}")      # wlock here: the line must not interleave with a request line
-        if not self.pause_ready.wait(timeout):
-            raise EngineDied("the engine did not answer the BPAUSE command")
-        line = (self.pause_ans or "").strip()
-        if not line:
-            raise EngineDied("the engine ended")
-        if not line.startswith("BPAUSE "):           # the engine always acks "BPAUSE <ms>"
-            raise EngineDied("the engine answered the pause with: " + line[:80])
-        return {"pause_ms": int(line.split()[1])}
+        with self.pause_lock:
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            self.pause_ready.clear()                     # only the answer to THIS line counts
+            self._send(f"BPAUSE {int(ttl_ms)} {int(bool(release))}")
+            held = self.pause_ready.wait(self.PAUSE_WAIT_S if timeout is None else timeout)
+            if held and self.pause_ans is None:
+                raise EngineDied("the engine ended")
+            return {**self.pause_state(), "holding": held}
+
+    def _pause_line(self, line: str) -> None:
+        """The engine's "BPAUSE <ms> ms released=<MiB> free=<MiB> waiting=<0|1>": the pause as it stands from now on."""
+        f = line.split()
+        try:
+            ms = max(0, int(f[1]))
+            kv = {k: int(v) for k, _, v in (x.partition("=") for x in f[3:])}
+        except (IndexError, ValueError):
+            return
+        now = time.monotonic()
+        start, end = self.pause_span
+        self.pause_total += max(0.0, min(now, end) - start)
+        self.pause_span = (now, now + ms / 1000.0)
+        self.pause_info = {"released_mib": kv.get("released", 0), "vram_free_mib": kv.get("free"),
+                           "waiting_for_vram": bool(kv.get("waiting"))}
+        self.pause_ans = line
+        self.pause_ready.set()
+
+    def pause_state(self) -> dict:
+        """The pause for /v1/pause and /v1/status, from the engine's last word on it."""
+        left = self.pause_span[1] - time.monotonic()
+        if left <= 0:
+            return {"paused": False, "left_s": 0.0, "released_mib": 0}
+        return {"paused": True, "left_s": round(left, 1), **self.pause_info}
+
+    def engine_clock(self) -> float:
+        """time.monotonic() that stands still during a pause: every limit on the engine's silence counts on it."""
+        now = time.monotonic()
+        start, end = self.pause_span
+        return now - self.pause_total - max(0.0, min(now, end) - start)
 
     def vision_encode(self, image: str, out: str, timeout: float | None = None) -> int:
         """--vision-gpu: `VENC <image> <out>` between requests (the caller holds the service's FIFO): the engine reads the picture on the GPU in
@@ -1675,11 +1709,13 @@ class StrataEngine:
                 raise EngineDied("the engine is not running")
             self.proc.stdin.write(f"VENC {image} {out}\n")
             self.proc.stdin.flush()
-            deadline = time.time() + (VISION_ENCODE_S if timeout is None else timeout)
+            deadline = self.engine_clock() + (VISION_ENCODE_S if timeout is None else timeout)
             while True:
                 try:
-                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                    line = self.lines.get(timeout=max(0.1, deadline - self.engine_clock()))
                 except queue.Empty:
+                    if self.engine_clock() < deadline:
+                        continue                         # a pause (POST /v1/pause) took part of the wait
                     raise EngineDied("the engine did not answer the VENC command") from None
                 if line is None:
                     raise EngineDied("the engine ended")
@@ -1977,18 +2013,18 @@ class StrataEngine:
         is still talking (PP / T lines of a read or a decode it was told to stop but has not yet) is never given up on;
         only one that says nothing for that long is."""
         wait_s = self.DRAIN_TIMEOUT_S if timeout is None else timeout
-        end = time.monotonic() + wait_s
+        end = self.engine_clock() + wait_s
         lines_q = self.lines if lines_q is None else lines_q
-        while time.monotonic() < end:
+        while self.engine_clock() < end:
             if born is not None and (self.gen != born or not self.alive()):
                 return None
             try:
-                line = lines_q.get(timeout=max(0.1, min(1.0, end - time.monotonic())))
+                line = lines_q.get(timeout=max(0.1, min(1.0, end - self.engine_clock())))
             except queue.Empty:
                 continue
             if line is None:
                 return None
-            end = time.monotonic() + wait_s                  # any line is progress
+            end = self.engine_clock() + wait_s               # any line is progress
             if line.startswith("DONE"):
                 self._parse_done(line)
             if line.startswith(until) or line.startswith("ERR"):
@@ -2059,10 +2095,10 @@ class StrataEngine:
         releasing.add(slot)
 
         def wait():
-            end = time.monotonic() + self.QUARANTINE_S      # no-progress limit: every line of the slot starts it again
+            end = self.engine_clock() + self.QUARANTINE_S   # no-progress limit: every line of the slot starts it again
             tail = list(stream or [])
             confirmed = False
-            while time.monotonic() < end:
+            while self.engine_clock() < end:
                 try:
                     line = q.get(timeout=5.0)
                 except queue.Empty:
@@ -2072,7 +2108,7 @@ class StrataEngine:
                 if line is None:
                     tail = []
                     break
-                end = time.monotonic() + self.QUARANTINE_S
+                end = self.engine_clock() + self.QUARANTINE_S
                 if line.startswith("BT "):
                     try:
                         tail.append(int(line.split()[2]))
@@ -2895,18 +2931,18 @@ class StrataEngine:
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
         allow = silence + min(len(ids), PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence > 0 else 0.0
-        heard, read_to = time.monotonic(), 0
-        beat = heard
+        heard, read_to = self.engine_clock(), 0
+        beat = time.monotonic()
         stall_s = ENGINE_STALL_S or 0.0
         stall_state: dict = {}
         try:
             while True:
                 wait = 10.0
                 if allow > 0:
-                    wait = min(wait, allow - (time.monotonic() - heard))
+                    wait = min(wait, allow - (self.engine_clock() - heard))
                     if wait <= 0:
                         done = True                       # no STOP and no drain: nothing is listening
-                        raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
+                        raise self._silent(f"the engine said nothing for {self.engine_clock() - heard:.0f} s during "
                                            "the request")
                 try:
                     if carry is not NO_LINE:              # the line read after a token for its LP line
@@ -2922,7 +2958,7 @@ class StrataEngine:
                         except EngineSilent:
                             done = True                   # as above: nothing is listening
                             raise
-                    if allow > 0 and time.monotonic() - heard >= allow:
+                    if allow > 0 and self.engine_clock() - heard >= allow:
                         continue                          # enforce the expired deadline before another heartbeat
                     if time.monotonic() - beat >= 10.0:
                         beat = time.monotonic()
@@ -2931,8 +2967,8 @@ class StrataEngine:
                 if line is None:
                     done = True
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
-                heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
-                beat = heard
+                heard = self.engine_clock()               # any line is output: T, PP, RESUME, INFO ...
+                beat = time.monotonic()
                 if stall_state:
                     stall_state.clear()
                 if line.startswith("T "):
@@ -2995,9 +3031,9 @@ class StrataEngine:
                 # #481: never an untimed wait here - it holds the request FIFO, and an engine that lost step never
                 # answers.  An engine that honours STOP gets the current allowance in all (a STOP during a prompt
                 # chunk is seen after it); an older one runs on to max_new, so each line only has to come in time.
-                heard = time.monotonic()
+                heard = self.engine_clock()
                 while True:
-                    left = allow - (time.monotonic() - heard) if allow > 0 else None
+                    left = allow - (self.engine_clock() - heard) if allow > 0 else None
                     try:
                         if carry is not NO_LINE:          # read already, after the last token
                             line, carry = carry, NO_LINE
@@ -3006,6 +3042,8 @@ class StrataEngine:
                         else:
                             line = lines_q.get(timeout=left)
                     except queue.Empty:
+                        if left is not None and self.engine_clock() - heard < allow:
+                            continue                      # a pause took part of the wait
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
@@ -3014,7 +3052,7 @@ class StrataEngine:
                         self._parse_done(line)
                         break
                     if not self.can_stop:
-                        heard = time.monotonic()
+                        heard = self.engine_clock()
 
     @staticmethod
     def _swallow_trailing_done(lines_q, wait: float = 0.3) -> None:
@@ -3048,7 +3086,7 @@ class StrataEngine:
     def _stall_check(self, heard: float, state: dict, stall_s: float) -> None:
         """#1317: called while the engine is silent.  Takes a baseline soon after the last line, and at stall_s of silence
         compares: no CPU and no I/O in all that time -> the engine is ended (EngineSilent); work going on -> one warning."""
-        age = time.monotonic() - heard
+        age = self.engine_clock() - heard
         if state.get("base") is None:
             state["base"] = self._activity()
             return
@@ -3120,7 +3158,7 @@ class StrataEngine:
         except OSError:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         silence = float(self.silence_s or 0)
-        heard = time.monotonic()
+        heard = self.engine_clock()
         want = "SAVED" if action == "save" else "RESTORED"
 
         def out_of_step(line: str) -> EngineDied:
@@ -3142,12 +3180,14 @@ class StrataEngine:
         allow = 0.0                                         # the announced blocking step's allowance, seconds
         while True:
             limit = max(silence, allow)
-            left = limit - (time.monotonic() - heard) if silence > 0 else None
+            left = limit - (self.engine_clock() - heard) if silence > 0 else None
             try:
                 if left is not None and left <= 0:
                     raise queue.Empty
                 line = self.lines.get(timeout=left)
             except queue.Empty:
+                if self.engine_clock() - heard < limit:
+                    continue                                # a pause took part of the wait
                 raise self._silent(f"the engine said nothing for {limit:.0f} s during a session {action}"
                                    + (f" (in a blocking step allowed {allow:.0f} s)" if allow > silence else "")) from None
             if line is None:
@@ -3164,7 +3204,7 @@ class StrataEngine:
                 except ValueError:
                     raise out_of_step(line) from None
                 last_done = done
-                heard, allow = time.monotonic(), 0.0
+                heard, allow = self.engine_clock(), 0.0
                 continue
             if head == "SWAIT":                            # a blocking step starts: its bounded allowance
                 try:
@@ -3175,7 +3215,7 @@ class StrataEngine:
                         raise ValueError
                 except ValueError:
                     raise out_of_step(line) from None
-                heard, allow = time.monotonic(), float(seconds)
+                heard, allow = self.engine_clock(), float(seconds)
                 continue
             if head == "FATAL":
                 raise EngineDied(line[6:].strip() or "the engine ended during a session restore")
@@ -3195,7 +3235,7 @@ class StrataEngine:
                     raise out_of_step(line) from None
                 return {"tokens": tokens, "bytes": size, "ms": ms}
             if head == "INFO" or head == "WARN":          # engine log lines may interleave; they are not answers
-                heard = time.monotonic()
+                heard = self.engine_clock()
                 continue
             raise out_of_step(line)
 
@@ -5883,18 +5923,17 @@ class Service:
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
-    def vram_pause(self, ttl_s: float) -> dict:
-        """BPAUSE, POST /v1/pause: freeze the batch windows for ttl_s seconds (0 resumes now) so a VRAM/VENC
-        lands between them while the slots stay alive.  A batch engine only; the engine's own TTL is the safety
-        valve.  Unlike #533's vram() this does NOT wait for the running requests: the engine answers between its
-        windows.  -> {"status": ..., "pause_ms": ...}."""
+    PAUSE_MAX_S = 3600.0
+
+    def vram_pause(self, ttl_s: float, release: bool = False) -> dict:
+        """POST /v1/pause: the running replies and prompt reads stand still for ttl_s seconds (0 goes on now), and with
+        `release` the GPU memory of the expert cache is free for another program meanwhile.  Unlike vram() this does NOT
+        wait for the running requests.  -> {"status": ..., "paused", "left_s", "released_mib", ...}."""
         if not hasattr(self.engine, "pause"):
-            raise ValueError("this engine cannot pause its batch windows")
-        if not getattr(self.engine, "batch", 0):
-            raise ValueError("pause needs a batch engine (--parallel/--batch)")
+            raise ValueError("this engine cannot pause")
         if not self.loaded():
             return {"status": "not loaded"}
-        return {"status": "ok", **self.engine.pause(int(ttl_s * 1000))}
+        return {"status": "ok", **self.engine.pause(int(ttl_s * 1000), release)}
 
     def vram(self, reserve_mib: int | None) -> dict:
         """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
@@ -6234,6 +6273,8 @@ class Service:
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
+        if hasattr(self.engine, "pause_state"):
+            live["pause"] = self.engine.pause_state()       # POST /v1/pause (the page's Pause button)
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
@@ -6330,6 +6371,7 @@ class Service:
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
+            "pause": self.engine.pause_state() if hasattr(self.engine, "pause_state") else None,   # POST /v1/pause
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
@@ -8966,14 +9008,16 @@ def make_handler(svc: Service):
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
-                if path == "/v1/pause":                      # BPAUSE: freeze the batch windows for a VRAM/VENC landing
-                    if not self._own_page("the VRAM pause"):
+                if path == "/v1/pause":                      # stop between two tokens; {"release": true} frees VRAM meanwhile
+                    if not self._own_page("the engine can be paused"):
                         return
-                    t = req.get("ttl_s")
-                    if not isinstance(t, (int, float)) or isinstance(t, bool) or t < 0 or t > 60:
-                        raise ValueError("ttl_s: a number of seconds, 0..60 (0 resumes now)")
+                    t, release = req.get("ttl_s"), req.get("release", False)
+                    if not isinstance(t, (int, float)) or isinstance(t, bool) or not 0 <= t <= svc.PAUSE_MAX_S:
+                        raise ValueError(f"ttl_s: a number of seconds, 0..{svc.PAUSE_MAX_S:.0f} (0 goes on now)")
+                    if not isinstance(release, bool):
+                        raise ValueError("release: true or false")
                     try:
-                        self._json(200, svc.vram_pause(float(t)))
+                        self._json(200, svc.vram_pause(float(t), release))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return

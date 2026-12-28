@@ -15923,6 +15923,7 @@ int main(int argc, char** argv) {
         // Whatever takes slots from the expert cache calls it first: the read computes from the experts it found there
         // (#40: an illegal memory access in the prompt's experts, in the first requests, while the windows' graphs are captured).
         std::function<void()> conc_read_wait;
+        std::function<bool()> conc_read_done;   // ... and whether it has ended
         // batch-oom: a window graph with no VRAM left (after the verifier freed its own graphs) takes expert cache slots
         if (kvg.on)
             ver.set_vram_relief([&](size_t bytes) -> size_t {
@@ -16818,6 +16819,10 @@ int main(int argc, char** argv) {
             std::condition_variable cv;
             std::deque<std::string> lines;
             bool eof = false;
+            // POST /v1/pause (`BPAUSE <ms> [release]`), set by the reader thread itself: a pause reaches a running request
+            std::atomic<int64_t> pause_until{0};      // progress_now_ms() time; 0 = none
+            std::atomic<bool> pause_release{false};   // the expert cache's memory goes back to the driver meanwhile
+            std::atomic<uint64_t> pause_seq{0};       // the lines read: the main thread answers each once
         };
         const auto in_shared = std::make_shared<StdinShared>();
         std::atomic<bool>& stop_req = in_shared->stop_req;
@@ -16859,9 +16864,17 @@ int main(int argc, char** argv) {
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { st->stop_req.store(true); continue; }
+                if (l.rfind("BPAUSE ", 0) == 0) {
+                    char* end = nullptr;
+                    const long long ms = std::strtoll(l.c_str() + 7, &end, 10);
+                    st->pause_release.store(std::atoi(end) != 0);
+                    st->pause_until.store(ms > 0 ? strata::core::progress_now_ms() + ms : 0);
+                    st->pause_seq.fetch_add(1);
+                    l = "BPAUSE";   // queued as a bare word: it only wakes the idle loop
+                }
                 std::lock_guard<std::mutex> lk(st->mu);
                 st->lines.push_back(l);
-                st->cv.notify_one();
+                st->cv.notify_all();
             }
             std::lock_guard<std::mutex> lk(st->mu);
             st->eof = true;
@@ -16890,6 +16903,9 @@ int main(int argc, char** argv) {
             return !in_lines.empty() || in_eof;
         };
         sp.should_stop = [&] { return stop_req.load(); };
+        std::function<void()> pause_at_chunk;        // POST /v1/pause: set with the pause's own code, below
+        std::atomic<bool> conc_main_waits{false};    // the main thread waits for a concurrent read's end: no pause holds that read
+        sp.at_chunk = [&] { if (pause_at_chunk) pause_at_chunk(); };
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(&stop_req);   // EXIT (kfd_quiet.hpp): a signal ends the running request like STOP (nothing without the handler)
 #endif
@@ -18093,41 +18109,219 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
-        // BPAUSE (1.12, fixed 1.12-2): the pause state is declared here, not in the main loop, so batch_step and
-        // pump see it too: a frozen window means NO loop starts a new window, not only the main one (the prompt
-        // read loops ran windows past the freeze before).  The TTL stays the safety valve.
-        std::atomic<Clock::time_point> vram_pause_until{Clock::time_point{}};   // set by the main thread, read by the reader thread
-        auto vram_paused = [&] { const auto until = vram_pause_until.load();   // ONE load: the deadline cannot tear mid-check
-                                 return until != Clock::time_point{} && Clock::now() < until; };
-        // the control lines between windows (1.12-2): shared by the main dispatch and the read loops' drains,
-        // so BPAUSE/VRAM/VENC are read WHILE streams run too - before, a streaming request hid them in the queue
-        // until its admission (the pause the owner saw as 'not working').  true: the line was a control command.
-        // 1.12-3: a read loop may ONLY set/clear the freeze (one timestamp, no device work): VRAM and VENC stay
-        // in the queue for the main dispatch between requests.  Running vram_command here mid-read crashed the
-        // engine at 12:34 (std::out_of_range); the read loops must never execute a remap.
-        auto bpause_cmd = [&](const std::string& line) -> bool {
-            if (line.rfind("BPAUSE ", 0) != 0) return false;
-            const long b_ms = std::atol(line.c_str() + 7);
-            vram_pause_until = b_ms > 0 ? Clock::now() + std::chrono::milliseconds(b_ms) : Clock::time_point{};
-            std::printf("BPAUSE %ld ms\n", b_ms > 0 ? b_ms : 0L);
-            std::fflush(stdout);
+        // ---- POST /v1/pause: `BPAUSE <ms> [release]` (#37, #39) ----
+        // The stdin thread sets the pause itself (StdinShared), so it reaches a request that is running.  Every loop meets it at
+        // a point where no window and no prompt chunk is in flight (pause_point): between decode windows, solo or batch,
+        // before a prompt chunk (Prefill::at_chunk), and between requests.  With `release` the expert cache's physical memory
+        // goes back to the driver for the pause: nothing computes meanwhile, so no table changes, and the same bytes return
+        // to the same addresses (the captured graphs stay valid) before the next window - a reply goes on exactly as it would
+        // have.  The time limit is the safety valve: a client that dies without resuming cannot freeze the engine for good.
+        uint64_t pause_acked = 0;                    // the BPAUSE lines answered (main thread)
+        std::atomic<bool> pause_asleep{false};       // the cache's memory is out: no other thread may start a chunk
+        std::atomic<bool> pause_parked{false};       // the prompt's reader thread waits at a chunk's start (under in_mu)
+        const auto main_tid = std::this_thread::get_id();
+        auto vram_paused = [&] {
+            const int64_t until = in_shared->pause_until.load();
+            return until != 0 && strata::core::progress_now_ms() < until;
+        };
+        // (asleep: the time limit has ended the pause, the cache is still to come back)
+        auto pause_due = [&] { return vram_paused() || pause_asleep.load() || in_shared->pause_seq.load() != pause_acked; };
+        struct CacheSleep {
+            std::vector<int64_t> chunks;                   // given back, ascending
+            std::vector<int64_t> raw;                      // of those: chunks with bytes RAM does not hold (a prompt's loan)
+            std::unique_ptr<uint8_t[]> raw_bytes;
+            std::vector<std::pair<int32_t, int32_t>> experts;   // (residency index, slot) to copy back from RAM
+        } csleep;
+        // the memory out (the device is quiet: no window, no chunk in flight).  False: `why`, and nothing was touched
+        auto cache_sleep = [&](std::string& why) -> bool {
+            strata::core::VmmRange* r = xcache.vmm_range();
+            why = multi_gpu || !stages.empty() || peer.valid() ? "more than one GPU"
+                : r == nullptr || r->mapped_count() == 0 ? "this start's expert cache is not one VMM range (--vram-elastic resizes with POST /v1/vram)"
+                : srcp == nullptr || src.complement_ready() ? "the low-RAM mode: the cache holds experts RAM does not"
+                : ajob ? "--adapt-async" : "";
+            if (!why.empty()) return false;
+            const auto t0 = Clock::now();
+            if (cudaDeviceSynchronize() != cudaSuccess) { why = cudaGetErrorString(cudaGetLastError()); return false; }
+            const int64_t G = (int64_t) strata::core::vmm_granularity(), N = r->chunks(), S = xcache.slots();
+            // what every slot holds: the table, a swap whose copy has landed but is not in the table yet, a background refill
+            std::vector<int32_t> owner((size_t) S, -1);
+            auto own = [&](int32_t i, int32_t s) {
+                if (s >= 0 && s < S && srcp->blob_stable(i / g.n_expert, i % g.n_expert) != nullptr) owner[(size_t) s] = i;
+            };
+            for (size_t i = 0; i < host_res.size(); ++i) own((int32_t) i, host_res[i]);
+            for (const auto& [i, s] : pending) own(i, s);
+            if (bgr.live)
+                for (size_t k = bgr.next ? bgr.ends[bgr.next - 1] : 0; k < bgr.items.size(); ++k) own(bgr.items[k].first, bgr.items[k].second);
+            std::vector<uint8_t> keep((size_t) N, 0);      // 1: bytes RAM does not hold
+            for (int64_t s = 0; s < S; ++s)
+                if (owner[(size_t) s] < 0)
+                    for (int64_t c = (int64_t) xcache.slot_offset(s) / G; c < N && c * G < (int64_t) xcache.slot_offset(s + 1); ++c) keep[(size_t) c] = 1;
+            for (int64_t c = (int64_t) xcache.slot_offset(S) / G; c < N; ++c) keep[(size_t) c] = 1;
+            csleep = CacheSleep{};
+            for (int64_t c = 0; c < N; ++c)
+                if (r->mapped(c) && keep[(size_t) c]) csleep.raw.push_back(c);
+            if (!csleep.raw.empty()) {
+                strata::core::detail::HostMemory hm;
+                const int64_t need = (int64_t) csleep.raw.size() * G;
+                if (strata::core::detail::host_available_memory(hm) && (int64_t) hm.available > need + (int64_t{4} << 30))
+                    csleep.raw_bytes.reset(new (std::nothrow) uint8_t[(size_t) need]);
+                bool ok = csleep.raw_bytes != nullptr;
+                for (size_t a = 0; ok && a < csleep.raw.size();) {   // a run of neighbours in one copy
+                    size_t b = a + 1;
+                    while (b < csleep.raw.size() && csleep.raw[b] == csleep.raw[b - 1] + 1) ++b;
+                    ok = cudaMemcpy(csleep.raw_bytes.get() + a * (size_t) G, r->base() + csleep.raw[a] * G, (b - a) * (size_t) G,
+                                    cudaMemcpyDeviceToHost) == cudaSuccess;
+                    a = b;
+                }
+                if (!ok) {   // no RAM for them: these chunks stay
+                    (void) cudaGetLastError();
+                    csleep.raw.clear();
+                    csleep.raw_bytes.reset();
+                }
+            }
+            for (int64_t c = 0; c < N; ++c)
+                if (r->mapped(c) && (!keep[(size_t) c] || csleep.raw_bytes != nullptr))
+                    if (const strata::core::VmmChunk h = r->unmap(c)) {
+                        strata::core::vmm_chunk_free(h);
+                        csleep.chunks.push_back(c);
+                    }
+            std::vector<uint8_t> gone((size_t) N, 0);
+            for (const int64_t c : csleep.chunks) gone[(size_t) c] = 1;
+            for (int64_t s = 0; s < S; ++s) {
+                if (owner[(size_t) s] < 0) continue;
+                bool hit = false;
+                for (int64_t c = (int64_t) xcache.slot_offset(s) / G; !hit && c < N && c * G < (int64_t) xcache.slot_offset(s + 1); ++c) hit = gone[(size_t) c] != 0;
+                if (hit) csleep.experts.emplace_back(owner[(size_t) s], (int32_t) s);
+            }
+            std::fprintf(stderr, "strata serve: paused: %lld MiB of the expert cache given back to the driver in %.0f ms (%zu experts; "
+                                 "%lld MiB of the prompt's buffers kept in RAM)\n",
+                         (long long) ((int64_t) csleep.chunks.size() * G >> 20), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                         csleep.experts.size(), (long long) ((int64_t) csleep.raw.size() * G >> 20));
             return true;
         };
-        // BPAUSE holds the prompt reads too: while the windows are frozen no new prompt chunk starts, so a cold
-        // read leaves the card alone between its chunks.  Applying a line is what arms AND lifts the freeze
-        // (`BPAUSE 0` wakes a frozen read); a read loop still runs no device command (1.12-3).
-        auto pause_wait = [&] {
-            while (true) {
-                {   std::lock_guard<std::mutex> lk(in_mu);   // the read loops' own BPAUSE drain (1.12-2)
-                    for (auto it = in_lines.begin(); it != in_lines.end();)
-                        if (bpause_cmd(*it)) it = in_lines.erase(it); else ++it;
+        // the answer to a BPAUSE line; also written while a resume waits for VRAM (`waiting`): the server counts no silence for `ms`
+        auto pause_say = [&](int64_t ms, bool waiting) {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            std::printf("BPAUSE %lld ms released=%lld free=%lld waiting=%d\n", (long long) ms,
+                        (long long) ((int64_t) csleep.chunks.size() * (int64_t) strata::core::vmm_granularity() >> 20), (long long) (free_b >> 20),
+                        waiting ? 1 : 0);
+            std::fflush(stdout);
+        };
+        // the memory back at the same addresses with the same bytes.  Another program may still hold it: up to 10 minutes
+        auto cache_wake = [&](std::string& e) -> bool {
+            strata::core::VmmRange* r = xcache.vmm_range();
+            const auto t0 = Clock::now();
+            const int64_t G = (int64_t) strata::core::vmm_granularity();
+            auto said_at = Clock::time_point{};
+            for (size_t a = 0; a < csleep.chunks.size();) {
+                size_t b = a + 1;
+                while (b < csleep.chunks.size() && csleep.chunks[b] == csleep.chunks[b - 1] + 1) ++b;
+                if (r->map_range(csleep.chunks[a], csleep.chunks[b - 1] + 1, [] { return strata::core::VmmChunk{0}; })) { a = b; continue; }
+                (void) cudaGetLastError();
+                if (Clock::now() - t0 > std::chrono::minutes(10) || [&] { std::lock_guard<std::mutex> lk(in_mu); return in_eof; }()) { e = "the VRAM the pause gave back is still in use by another program"; return false; }
+                if (said_at == Clock::time_point{}) std::fprintf(stderr, "strata serve: resuming: waiting for VRAM another program holds\n");
+                if (Clock::now() - said_at > std::chrono::seconds(5)) { said_at = Clock::now(); pause_say(15000, true); }
+                strata::core::progress().beats.fetch_add(1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            bool ok = true;
+            for (size_t a = 0; ok && a < csleep.raw.size();) {
+                size_t b = a + 1;
+                while (b < csleep.raw.size() && csleep.raw[b] == csleep.raw[b - 1] + 1) ++b;
+                ok = cudaMemcpy(r->base() + csleep.raw[a] * G, csleep.raw_bytes.get() + a * (size_t) G, (b - a) * (size_t) G,
+                                cudaMemcpyHostToDevice) == cudaSuccess;
+                a = b;
+            }
+            for (size_t k = 0; ok && k < csleep.experts.size(); ++k) {
+                const auto [i, s] = csleep.experts[k];
+                ok = cudaMemcpyAsync(xcache.device_slot(s), srcp->blob_stable(i / g.n_expert, i % g.n_expert),
+                                     (size_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert), cudaMemcpyHostToDevice, adapt_stream) == cudaSuccess;
+            }
+            if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("refilling the expert cache after a pause: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            std::fprintf(stderr, "strata serve: resumed: the expert cache is back in %.0f ms\n",
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            csleep = CacheSleep{};
+            if (kvg_audit) kvg_audit("pause", true);   // debug (STRATA_KVG_CHECK=2): every expert's bytes against RAM
+            return true;
+        };
+        // the prompt's reader thread beside the batch slots: it stands at a chunk's start while the pause lasts and until the
+        // cache is back.  Not while the main thread waits for the read's end (conc_read_wait).
+        auto pause_park = [&] {
+            if (!vram_paused() && !pause_asleep.load()) return;
+            std::unique_lock<std::mutex> lk(in_mu);
+            pause_parked.store(true);
+            in_cv.notify_all();
+            while ((vram_paused() && !conc_main_waits.load()) || pause_asleep.load()) {
+                strata::core::progress().beats.fetch_add(1);
+                in_cv.wait_for(lk, std::chrono::milliseconds(5));
+            }
+            pause_parked.store(false);
+        };
+        // The main thread, nothing in flight: waits the pause out and answers each BPAUSE line once it holds ("BPAUSE <ms left>
+        // ms released=<MiB> free=<MiB>").  `reader_done`: a prompt is read on another thread, and this says whether it ended.
+        // `commands`: nothing of a request is half done, so a VRAM / VENC line may run in the frozen gap (#37).
+        std::function<bool(const std::string&)> pause_command;
+        auto pause_point = [&](const std::function<bool()>& reader_done = nullptr, bool commands = false) {
+            bool tried = false;
+            while (pause_due()) {
+                const uint64_t seq = in_shared->pause_seq.load();
+                const bool on = vram_paused(), want = on && in_shared->pause_release.load();
+                if (want && !tried) {
+                    bool quiet = true;
+                    if (reader_done) {   // it stands at a chunk's start, or it has ended: from here on it stays there
+                        std::lock_guard<std::mutex> lk(in_mu);
+                        quiet = pause_parked.load() || reader_done();
+                        if (quiet) pause_asleep.store(true);
+                    }
+                    if (quiet) {
+                        tried = true;
+                        std::string why;
+                        const bool out = cache_sleep(why);
+                        pause_asleep.store(out);
+                        if (!out) std::fprintf(stderr, "strata serve: paused, no VRAM given back: %s\n", why.c_str());
+                    }
                 }
-                if (!vram_paused()) return;   // not frozen, or just released: the read goes on
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (!on && pause_asleep.load()) {
+                    std::string e;
+                    if (!cache_wake(e)) exit_gpu_fatal(e);
+                    { std::lock_guard<std::mutex> lk(in_mu); pause_asleep.store(false); }
+                    in_cv.notify_all();
+                    tried = false;   // (a pause that came meanwhile releases again)
+                }
+                if (seq != pause_acked && (!want || tried)) {
+                    pause_acked = seq;
+                    pause_say(on ? std::max<int64_t>(1, in_shared->pause_until.load() - strata::core::progress_now_ms()) : 0, false);
+                }
+                if (!on) continue;   // (a line that came meanwhile is answered too)
+                strata::core::progress().beats.fetch_add(1);   // the watchdog (#29): a pause is not a hang
+                std::string cmd;
+                {
+                    std::unique_lock<std::mutex> lk(in_mu);
+                    if (in_eof) { in_shared->pause_until.store(0); continue; }   // the server ends the engine: no pause holds that
+                    if (commands && pause_command)
+                        for (auto it = in_lines.begin(); it != in_lines.end(); ++it)
+                            if (it->rfind("VRAM", 0) == 0 || (!pause_asleep.load() && it->rfind("VENC ", 0) == 0)) { cmd = std::move(*it); in_lines.erase(it); break; }
+                    if (cmd.empty()) in_cv.wait_for(lk, std::chrono::milliseconds(want && !tried ? 1 : 20));
+                }
+                if (cmd.empty()) continue;
+                if (pause_asleep.load()) {
+                    std::printf("ERR VRAM: not while a pause has given the expert cache back\n");
+                    std::fflush(stdout);
+                } else {
+                    pause_command(cmd);
+                }
             }
         };
+        pause_at_chunk = [&] {
+            if (std::this_thread::get_id() == main_tid) pause_point();
+            else pause_park();
+        };
         auto ctrl_cmd = [&](const std::string& line) -> bool {
-            if (bpause_cmd(line)) return true;   // the freeze itself: one parse, one ack format (bpause_cmd above)
+            if (line == "BPAUSE") return true;   // the stdin thread has set it: the loop's next turn meets it (pause_point)
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
                 if (batch_on() && !vram_paused()) verr = "VRAM: not while batch slots are decoding";
@@ -18149,13 +18343,11 @@ int main(int argc, char** argv) {
 #endif
             return false;
         };
+        pause_command = ctrl_cmd;
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
-            if (vram_paused()) {   // BPAUSE: no window starts (every loop enters here); true = a fine no-op
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                return true;
-            }
+            if (pause_due()) pause_point(conc_read_done);   // no window starts in a pause (the loops of a prompt read come here too)
             bool mtp_drafting = false;   // this fork: the MTP slots draft after this window (they fit the windows)
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
@@ -18852,10 +19044,6 @@ int main(int argc, char** argv) {
         strata::program::PipeProbe p4(n_pipe, pg.size());
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
-            if (vram_paused()) {   // BPAUSE: no stage moves while the windows are frozen; true = a fine no-op
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                return true;
-            }
             ++pipe_tick;
             const strata::program::PipeProbe::PumpScope p4_scope(p4);
             if (p4.timing()) {
@@ -19222,11 +19410,12 @@ int main(int argc, char** argv) {
                 if (seconds >= 0 && std::chrono::duration<double>(Clock::now() - t0).count() >= seconds) return false;
             }
         };
-        // BPAUSE <ms> (the watcher's VRAM pause): the batch windows freeze for that long, so a VRAM/VENC lands
-        // between them while the slots stay alive.  The TTL is the safety valve: a watcher that ends without
-        // BPAUSE 0 cannot freeze the decode for good.
         for (;;) {
             line_drain_ms = 0.0;
+            if (pause_due()) {
+                if (piped && !pipe_drain()) return 1;   // the groups in flight finish first
+                pause_point(nullptr, true);
+            }
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
             // Between requests (nothing in flight): the park pools' upkeep, which the park and the prompt read leave alone
             if (!batch_on() && !(piped && pipe_inflight()) && !strata::core::progress().busy.load()) {
@@ -19237,7 +19426,6 @@ int main(int argc, char** argv) {
                 if (!try_next_line(line)) {
                     if (pressure_ms > 0 && Clock::now() - pressure_at >= std::chrono::milliseconds(pressure_ms))
                         ram_pressure("between batch windows");
-                    // no freeze check here: batch_step/pump below open with the same guard (BPAUSE: no window starts)
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
@@ -21651,7 +21839,6 @@ int main(int argc, char** argv) {
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
-                    pause_wait();   // BPAUSE: no prompt chunk starts while the windows are frozen
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
@@ -21708,9 +21895,13 @@ int main(int argc, char** argv) {
                     in_prompt_read = true;
                     conc_read = true;
                     drive.d.fetch_hold = true;   // no window admits an expert into the cache under the read (#40 #41)
+                    conc_read_done = [&] { return done.load(std::memory_order_acquire); };
                     conc_read_wait = [&] {
                         std::unique_lock<std::mutex> lk(in_mu);
+                        conc_main_waits.store(true);   // (a pause does not hold it meanwhile: this thread could not answer)
+                        in_cv.notify_all();
                         in_cv.wait(lk, [&] { return done.load(std::memory_order_acquire); });
+                        conc_main_waits.store(false);
                     };
                     strata::prefill::Prefill::set_share_blocked(true);
                     std::thread reader([&] {
@@ -21733,6 +21924,7 @@ int main(int argc, char** argv) {
                     // STRATA_CONC_TEST=1 (diagnostic): the concurrent path with no window beside the read (the slots wait)
                     static const bool conc_test_paused = [] { const char* v = std::getenv("STRATA_CONC_TEST"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
                     while (!done.load(std::memory_order_acquire)) {
+                        if (pause_due()) pause_point(conc_read_done);
                         if (step_ok && batch_on() && !conc_test_paused) {
                             step_ok = batch_step();
                             // STRATA_BATCH_CONC_GAP_US (test, default 0): a pause after each window while the prompt is read,
@@ -21750,7 +21942,6 @@ int main(int argc, char** argv) {
                         }
                         std::lock_guard<std::mutex> lk(in_mu);   // a BSTOP that came meanwhile ends its slot at its next window
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
-                            if (bpause_cmd(*it)) { it = in_lines.erase(it); continue; }   // BPAUSE only here: VRAM/VENC stay in the queue for the main dispatch (1.12-3)
                             if (it->rfind("BSTOP ", 0) == 0) {
                                 const int b = std::atoi(it->c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
@@ -21762,6 +21953,7 @@ int main(int argc, char** argv) {
                     }
                     reader.join();
                     conc_read_wait = nullptr;
+                    conc_read_done = nullptr;
                     drive.d.fetch_hold = false;
                     in_prompt_read = false;
                     conc_read = false;
@@ -22006,12 +22198,11 @@ int main(int argc, char** argv) {
                         bool read_ok = true;
                         std::string read_err;
                         in_prompt_read = true;
-                        sp.stop_at_chunk = [&] { return vram_paused() || want_yield.load(std::memory_order_acquire) >= 0; };
+                        sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
                         share_gate();   // on this thread, before the reader starts
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
-                                pause_wait();   // BPAUSE: the read's thread starts no chunk in a freeze
                                 if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                                 read_ok = sp.run(ids.data() + q0, b0 - q0, q0, read_err);
                             } catch (const std::exception& x) {
@@ -22038,6 +22229,10 @@ int main(int argc, char** argv) {
                         bool pump_ok = true;
                         size_t seen = 0;   // in_lines' length after the last look: a line that comes wakes the wait
                         while (!done.load(std::memory_order_acquire)) {
+                            if (pause_due()) {   // (a layer split: a freeze only) the groups in flight finish first
+                                pump_ok = pump_ok && pipe_drain();
+                                pause_point([&] { return done.load(std::memory_order_acquire); });
+                            }
                             const bool decoding = pump_ok && (batch_on() || pipe_inflight());
                             if (decoding) pump_ok = pump(true);
                             std::unique_lock<std::mutex> lk(in_mu);
@@ -22048,7 +22243,6 @@ int main(int argc, char** argv) {
                             // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD ends the read at
                             // its next chunk
                             for (auto it = in_lines.begin(); it != in_lines.end();) {
-                                if (bpause_cmd(*it)) { it = in_lines.erase(it); continue; }   // BPAUSE only here: VRAM/VENC stay in the queue for the main dispatch (1.12-3)
                                 if (it->rfind("BSTOP ", 0) == 0) {
                                     const int b = std::atoi(it->c_str() + 6);
                                     if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
@@ -22093,7 +22287,7 @@ int main(int argc, char** argv) {
                             e = read_err;
                             return false;
                         }
-                        if (q < b0 && want_yield.load() >= 0 && give_way(want_yield.load(), q, e)) return false;
+                        if (q < b0 && give_way(want_yield.load(), q, e)) return false;
                         q0 = q;   // done, or the give-way was not taken there: the rest goes on the same way
                     }
                     return true;
@@ -22187,7 +22381,6 @@ int main(int argc, char** argv) {
                     {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD is for this read
                         std::lock_guard<std::mutex> lk(in_mu);
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
-                            if (bpause_cmd(*it)) { it = in_lines.erase(it); continue; }   // BPAUSE only here: VRAM/VENC stay in the queue for the main dispatch (1.12-3)
                             if (it->rfind("BSTOP ", 0) == 0) {
                                 const int b = std::atoi(it->c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
@@ -23340,6 +23533,7 @@ int main(int argc, char** argv) {
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                if (pause_due()) pause_point();   // POST /v1/pause: between two windows (the tier's thread was joined at the round's end)
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token

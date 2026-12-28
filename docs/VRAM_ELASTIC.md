@@ -68,24 +68,49 @@ Content-Type: application/json          (anything else: 415)
 - `VRAM: a prompt's loan is still out`.
 - A device error before the resize: `VRAM: <cuda error>`.
 
-## Letting a `VRAM` land through a running decode (`BPAUSE`, `POST /v1/pause`)
+## Pausing the replies, and lending their VRAM to another program (`POST /v1/pause`)
 
-`POST /v1/pause {"ttl_s": N}` (0..60) freezes the batch windows for N seconds so a `VRAM` or `VENC` can land between
-them while the slots stay alive: the server writes the engine's `BPAUSE <ms>` control line, which the read loops take
-even while slots stream. A freeze is armed and lifted by APPLYING a line, so `BPAUSE 0` also wakes a read that is
-already waiting. While frozen the batch step and the pump do nothing, the refusal above does not fire, and no new
-prompt chunk starts either: the prompt read is held at its chunk boundaries (`pause_wait()`), which is where a cold
-20k-token read spends the card. A drain may only set or clear the freeze timestamp — a remap is never run mid-read.
-The pause takes no request `ctl` (under it it would reach the engine only after that request ended), its answer
-arrives outside `lines`, and the line goes under `wlock` so it cannot interleave with a request line. The TTL is the
-safety valve: a requester that dies without resuming cannot freeze the decode for good. Answers
-`{"status": "ok", "pause_ms": ...}`; a bad `ttl_s` is 400, a dead or silent engine 503. `not loaded` answers like
-`/v1/vram`. **(code)**
-Everything here is paid in chunk boundaries, not in milliseconds: the ack and the resumed read arrive at the next
-boundary. Measured (RTX 6000D, 120B MoE, two 20k-token streams + an image program): a 30 GiB window landed ~2 s into
-a live decode, the decode paid ~1-2 s and then ran ~1.7x faster on the full expert cache, both streams alive. On a
-26k-token read at `prompt_chunk` 8192 (a ~1.1 s period): ack 0.77-0.81 s, and a 5 s pause held the read for 4.7-5.3 s
-while the decoding slots paid nothing; a decode freeze answered in 4-15 ms and streamed 0 bytes while frozen.
+`POST /v1/pause {"ttl_s": N, "release": true}` stops the engine between two tokens (or between two chunks of a prompt it is
+reading), gives the VRAM of its expert cache back to the driver, and answers once that is done. `{"ttl_s": 0}` goes on: the
+memory is taken back, the same experts are copied in from RAM, and every reply continues from its next token. Nothing is
+cancelled, no conversation is lost, and the tokens are the ones that would have come without the pause. No start option is
+needed, and it works with one chat and with `--parallel` / `--batch`.
+
+- **`ttl_s`** 0..3600. The engine goes on by itself after that long, so a client that dies cannot freeze it for good.
+- **`release`** (default false): without it the engine only stands still and keeps its memory. That is enough for a
+  `VRAM` or `VENC` command to land between two batch windows.
+- **The answer**: `{"status": "ok", "paused": true, "left_s": 3599.9, "released_mib": 24190, "vram_free_mib": 25123,
+  "waiting_for_vram": false, "holding": true}`. `holding` false: the engine had not reached a stopping point within 60 s (a
+  slow PC in the middle of a prompt chunk); the pause takes hold as soon as it does. `GET /v1/status` has the same under
+  `pause`. A bad `ttl_s` is 400, a dead engine 503, an unloaded model `not loaded`.
+- **New requests** that arrive meanwhile wait, with their keep-alives. The server's limits on a silent engine do not count
+  the pause.
+- **When another program still holds the memory at the end**, the engine waits for it, up to 10 minutes
+  (`waiting_for_vram`), then ends so that the next request starts it again.
+- **What stays in VRAM**: the K/V, the buffers and the code, about 6 GiB with Flash-Next. A prompt that is being read
+  borrows part of the cache for its buffers; that part goes to RAM and back (8 GiB at most here), or stays in VRAM when RAM
+  has no room for it.
+- **Not released** (the pause still holds, `released_mib` 0, the engine's log says why): `--vram-elastic` (it has
+  `POST /v1/vram`), more than one GPU, the low-RAM mode (its cache holds experts RAM does not).
+
+The web page has a button for it (Pause, next to Unload; it resumes by itself after an hour). From a command line:
+
+```
+curl -X POST http://127.0.0.1:8080/v1/pause -H "Content-Type: application/json" -d "{\"ttl_s\": 600, \"release\": true}"
+curl -X POST http://127.0.0.1:8080/v1/pause -H "Content-Type: application/json" -d "{\"ttl_s\": 0}"
+```
+
+Measured on an RTX 5090 with 128 GB of RAM (Flash-Next, our GPTQ, 262K context): 24.2 GB of the 32 come back in about 1.2 s in the
+middle of a reply and 2.5-3.5 s in the middle of a prompt; going on takes 1.5-2.3 s. Another program filled 20 GiB
+meanwhile. With a fixed window size and no adaptive tier the replies were the same to the byte as without a pause, and an
+audit of every expert in VRAM against RAM after each pause found no difference.
+
+How it works: the server writes `BPAUSE <ms> <release>`, and the engine's stdin thread sets the pause itself, so it reaches a
+request that is running. Each loop meets it where nothing is in flight (`pause_point` in generate.cpp); a prompt that is
+read beside the slots waits at its next chunk (`Prefill::at_chunk`). The cache's address range stays reserved and its tables
+stay as they are, so the captured graphs are still valid when the memory is back. The first version of the pause, for the
+batch windows and without the release, is @BooterFTD's (#37); measured there on an RTX 6000D (120B MoE, two 20k-token streams
+and an image program): a decode freeze answered in 4-15 ms and streamed nothing while frozen.
 
 ## Failure inside a resize **(code)**
 

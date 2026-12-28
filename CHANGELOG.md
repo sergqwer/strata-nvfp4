@@ -4,6 +4,21 @@ Every release of Strata NVFP4, the newest first. Each version links to its GitHu
 changed in it; [docs/NVFP4.md](docs/NVFP4.md) has the measurements behind each one. Back to the
 [README](README.md); this page replaces its What's new list.
 
+## 0.2.15-nvfp4.11
+
+- **Pause the replies and lend their VRAM to another program: `POST /v1/pause`.** The engine stops between two tokens, gives
+  the memory of its expert cache back (24 GB of an RTX 5090's 32 in about a second), and later goes on from the same token:
+  no reply is cut off and no conversation is lost. There is a Pause button on the web page
+  ([how it works](docs/VRAM_ELASTIC.md)). It began as @BooterFTD's pause of the batch windows (#37).
+- **Fixed: with parallel chats, a long prompt could stop the engine or get a wrong answer (#40, #41).** While one chat was
+  answering and another one's prompt was being read, the answer's windows could move experts out of the VRAM cache that the
+  prompt still needed. The engine then ended with "an expert is neither resident, streamed nor on the peer" or "an illegal
+  memory access", or computed with another expert's weights. It showed with large prompt chunks (`--prefill 8192`): 0 of 6
+  prompts came out right before, 14 of 14 now.
+- **The note about an engine that ended names the GPU code's own reason (#43)**, for example "out of memory", which was only in
+  the log's last line before.
+- **Community benchmark:** Flash-Next on an RTX 3090 with NVIDIA's NVFP4, by @rima-sayan (#42).
+
 ## 0.2.15-nvfp4.10
 
 Released 2026-12-28: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.10).
