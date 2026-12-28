@@ -460,6 +460,10 @@ public:
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
+    /// This fork (the REGRAPH command): free every solo window graph and the commit graph between
+    /// requests; each is captured again on its first use, from the buffers as they are now.  -> how many were freed
+    /// (0 with --pipeline-windows, whose graphs are prepared once and kept).
+    int drop_window_graphs() { return drop_solo_graphs(); }
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;

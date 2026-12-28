@@ -149,6 +149,13 @@ main { flex: 1; min-height: 0; display: flex; }
   padding-inline: 8px;
 }
 .req-head { display: flex; align-items: center; justify-content: space-between; gap: var(--st-s-2); }
+/* this fork: the Monitor's table of chats (one row per batch slot, then the chats without a slot) */
+.chats-card td { vertical-align: top; }
+.chats-card .chat-name { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chats-card .chat-tail { max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--st-font-mono); }
+.chats-card .chat-again { color: var(--st-danger-text); font-weight: 600; }
+.chats-card .chat-out td { background: var(--st-danger-tint); }
+.chats-card .chats-note { margin: var(--st-s-2) 0 0; }
 .table-wrap.all { max-height: 420px; overflow-y: auto; }
 .req-totals { margin: 0; font-size: var(--st-fs-sm); }
 .req-totals:empty { display: none; }

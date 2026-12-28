@@ -4,6 +4,25 @@ Every release of Strata NVFP4, the newest first. Each version links to its GitHu
 changed in it; [docs/NVFP4.md](docs/NVFP4.md) has the measurements behind each one. Back to the
 [README](README.md); this page replaces its What's new list.
 
+## 0.2.15-nvfp4.12
+
+Released 2026-12-29: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.12).
+
+- **Agent clients with several chats read less again.** Claude Code runs a main chat and sub-agents and asks for a progress
+  summary of each every few seconds. Those summaries pushed live chats out of the caches, and each of them then read its whole
+  history again.
+  - **The RAM conversation cache** now gives up chats at rest first and chats that wait for a tool's result last, and a summary
+    takes no place of its own. `STRATA_CHAT_RULES=0` brings the old order back ([rules and measurements](docs/DETAILS.md)).
+  - **Parallel chats (`--batch`)**: a summary waits for its own chat's slot, and a slot keeps the turn checkpoint before its own, so
+    the chat goes on where it was ([what is left](docs/BATCHING.md#agent-clients-a-chat-keeps-its-slot)).
+- **A new picture no longer makes the conversation before it be read again.** With one chat too: on Flash-Next the second picture
+  of a chat now reuses the first one's 3,200 tokens instead of none. Batch slots keep conversations with pictures as well
+  (8 picture chats on 8 slots: 84.6% of the follow-up prompts reused instead of 4.2%).
+- **The Monitor tab lists the chats**: which one each slot holds, what it is doing, its context, and how much was read again.
+- **For debugging:** `POST /v1/audit` checks the expert cache against RAM and the model file, `POST /v1/regraph` captures the CUDA
+  graphs again. When a request's drafts suddenly stop being accepted, the engine does the second by itself, once.
+- **Update:** close the server and run `update.cmd` (`UPDATE.bat` in a clone). No new files for the models you have.
+
 ## 0.2.15-nvfp4.11
 
 Released 2026-12-29: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.11).

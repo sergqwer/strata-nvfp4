@@ -730,6 +730,7 @@ system prompt with a billing header that changes on every request; the server pi
 | `--conversation-cache-mib N`, `--conversation-cache-slots N` | Park conversations in a bounded host-RAM cache so alternating requests (controller and worker histories, sub-agents) reuse their prompts. Without `--conversation-cache-mib` the budget is 40% of the RAM left above `--conversation-cache-min-free-mib` once the model is loaded, at most 8192 MiB in steps of 256, off when under 1024; the engine log says which. `0` turns it off. It preserves histories; it does not run requests at once. |
 | `--conversation-cache-min-tokens N` | Park only conversations of at least N tokens, so short side requests do not evict a long conversation. Default `0` (park all). |
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
+| `--tool-token ID` (this fork) | The token that opens a tool call, for the chat rules below. Default `248058`; `-1` = off. |
 | `--conversation-cache-min-free-mib N` | RAM floor, default 2560. Parking and session files are skipped when less than the snapshot plus the floor is available. |
 | `--memory-limit-mib N` (or `STRATA_MEMORY_LIMIT_MIB`) | Total RAM this engine's container may use, for when a container cannot see its own limit. Config `args`: `"--memory-limit-mib", "102400"`. `0` = none. |
 
@@ -767,13 +768,29 @@ in a RAM copy, as much as the RAM available at the start allows after a headroom
   tight memory limit the system can then swap part of it out: with a 51.75 GiB limit on an R9700 PC (explicit 45.24 GiB budget, one run)
   prompts read at 920 against 1,754 tok/s and decoding ran at 77.7 against 83.3 tok/s.
 
-Snapshots hold running state, checkpoints, used K/V pages and draft-layer K/V. They add host RAM, not VRAM. Oldest parked entries
-are evicted first. A new conversation that starts at a checkpoint inside a parked one (sub-agents that share a system prompt)
+Snapshots hold running state, checkpoints, used K/V pages and draft-layer K/V. They add host RAM, not VRAM. Which one
+leaves first when the cache is full: see the chat rules below. A new conversation that starts at a checkpoint inside a parked one (sub-agents that share a system prompt)
 restores that prefix and leaves the parked conversation in place (the log says "borrowed"). Oversized snapshots or host
 allocation failures fall back to ordinary prompt processing. With `--layer-split` a parked conversation holds one image per
 stage. Parked snapshots are not kept across restarts; session files are. `STRATA_SNAPSHOT_FULL_CAPTURE=1` disables K/V
 retention for diagnostics. The Monitor tab's **Conversation cache** card shows parked, restored and evicted counts and the
 prompt tokens the cache gave back; `/metrics` has the same under `"conversation_cache"`.
+
+**The chat rules (this fork, on by default; `STRATA_CHAT_RULES=0` evicts the oldest first, as before).** An agent client such as
+Claude Code runs a main chat and several sub-agents, and asks for a progress summary of each every few seconds. With the plain
+oldest-first rule those summaries took the places of chats that were about to go on. Now:
+
+- A chat at rest leaves first, then one whose state is unknown, and a chat that waits for a tool's result last; within each, the
+  oldest first. "Waits for a tool" means that its last answer holds the tool-call token (`--tool-token`, default 248058, the
+  `<tool_call>` of the Qwen models here; -1 turns this rule off).
+- A side request - the chat's own prompt with at most 512 tokens put in - borrows from its chat and takes no place.
+- A conversation is not parked when it could only push out chats that wait for a tool.
+- When a prompt quotes the summary an earlier request ended with (a compacted chat), the copies of the old chat count as at rest.
+
+Measured with simulated agents (4 places of 16 GiB in all, RTX 5090): 4 chats at once lost 0 turns to a full re-read instead of 2,
+6 chats 19 instead of 24 with Flash-Next and 5 instead of 22 with Qwen4-35B-A3B. More chats that wait for a tool than places
+still means that the oldest of them is read again.
+
 
 ### Session files (disk)
 

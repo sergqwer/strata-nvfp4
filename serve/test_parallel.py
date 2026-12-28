@@ -497,12 +497,266 @@ class PickSlot(unittest.TestCase):
     def test_slots_view(self):
         e = self.engine(2)
         e.slot_held[1] = [1, 2]
+        st = {"label": "Agent 1 studies tides", "chat": "ab12", "phase": "answering", "generated": 4,
+              "first_token": time.time() - 1, "tail": "so far"}
         e.slot_live[0] = {"slot": 0, "state": "decoding", "prompt_tokens": 9, "generated": 4,
-                          "started": time.time() - 2, "first_token": time.time() - 1}
+                          "started": time.time() - 2, "first_token": time.time() - 1, "status": (st, []), "reused": 5}
         v = e.slots_view()
         self.assertEqual(v[0]["state"], "decoding")
         self.assertEqual(v[0]["generated"], 4)
-        self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
+        # this fork, the Monitor's table of chats: whose chat the slot holds and what it is doing
+        self.assertEqual((v[0]["label"], v[0]["chat"], v[0]["phase"], v[0]["context_tokens"], v[0]["reused"]),
+                         ("Agent 1 studies tides", "ab12", "answering", 13, 5))
+        self.assertEqual({k: v[1][k] for k in ("slot", "state", "held_tokens")},
+                         {"slot": 1, "state": "idle", "held_tokens": 2})
+        self.assertEqual((v[1]["context_tokens"], v[1]["chat"], v[1]["last"]), (2, None, None))
+        # the request ends: the slot keeps the conversation, and its row keeps the chat and the request's own figures
+        st["final"] = {"prompt_tokens": 9, "reused": 5, "output_tokens": 4, "tok_s": 40.0, "lost": 0, "finish": "stop"}
+        e.slot_held[0] = list(range(12))
+        e._slot_rest(0)
+        row = e.slots_view()[0]
+        self.assertEqual((row["state"], row["chat"], row["context_tokens"]), ("idle", "ab12", 12))
+        self.assertEqual((row["last"]["prompt_tokens"], row["last"]["reused"], row["last"]["tok_s"]), (9, 5, 40.0))
+        e.slot_live[1] = {"slot": 1, "state": "reading", "prompt_tokens": 3, "generated": 0, "started": time.time()}
+        e._slot_rest(1)                                             # a request with no status of its own: no error
+        self.assertIsNone(e.slot_live[1])
+
+    def test_a_side_request_waits_for_the_slot_of_its_chat(self):
+        # this fork: an agent client's side request - the chat's history, then a new message where the chat's own turn is
+        # still being answered - waits for that chat's slot.  In another slot it overwrote another chat, which then read
+        # its whole conversation again and took a third chat's slot (8 agents on 8 slots)
+        T = StrataEngine.TURN_ID
+        e = self.engine(3)
+        chat = [T, 1, 2, 3, T, 4, 5, 6]                             # the system turn and a user turn
+        own = chat + [T, 7, 8]                                      # ... and the header of the answer being written
+        side = chat + [T, 9, 10, 11, T, 7, 8]                       # the same history, another message, its header
+        other = [T, 1, 2, 3, T, 40, 41, 42, T, 7, 8]                # another chat of the same client
+        e.slot_held = [[], other + [50, 51], []]
+        self.assertEqual(e.pick_slot(own), 0)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, own)
+        self.assertIsNone(e.pick_slot(side))                        # neither the empty slot nor the other chat's
+        self.assertEqual(e.pick_slot(list(own)), 2)                 # the same prompt again is another request: no wait
+        self.assertEqual(e.pick_slot(other + [50, 51, T, 4, T, 7, 8]), 1)   # other chats go on as before
+        # the turn has ended: the slot holds its prompt and answer, and the side request branches at the boundary
+        e.slot_busy[0], e.slot_held[0] = False, own + [60, 61, 62]
+        self.assertEqual(e.pick_slot(side), 0)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, side)
+        e.slot_held[0] = []
+        self.assertEqual(e.slot_marks[0], [len(side) - 3, len(chat)])   # its own boundary, and the one it branched at
+        # the chat's next turn while the side request runs: it waits as well ...
+        nxt = own + [60, 61, 62, T, 12, 13, T, 7, 8]
+        self.assertIsNone(e.pick_slot(nxt))
+        # ... and afterwards the slot is still the chat's: the engine kept the checkpoint of the boundary before
+        e.slot_busy[0], e.slot_held[0] = False, side + [70, 71]
+        self.assertEqual(e.pick_slot(nxt), 0)
+
+    def test_the_chat_goes_after_the_side_request_that_waited(self):
+        # this fork: the side request waited for the chat's slot; when the turn ends the chat's next turn arrives at
+        # once and finds its whole conversation in the free slot - but the side request was first, and it must not
+        # fall behind turn after turn until the slot holds no checkpoint it can start from (a stress run:
+        # 4 such requests read 20-30K tokens from the start in other chats' slots)
+        class Rq:
+            stop = False
+
+            def is_set(self):
+                return self.stop
+        T = StrataEngine.TURN_ID
+        e = self.engine(2)
+        chat = [T, 1, 2, 3, T, 4, 5, 6]
+        own = chat + [T, 7, 8]
+        side = chat + [T, 9, 10, 11, T, 7, 8]
+        nxt = own + [60, 61, 62, T, 12, 13, T, 7, 8]                # the chat's own next turn
+        other = [T, 1, 2, 3, T, 40, 41, 42, T, 7, 8]
+        e.slot_held = [[], other + [50, 51]]
+        self.assertEqual(e.pick_slot(own, Rq()), 0)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, own)
+        s, n = Rq(), Rq()
+        self.assertIsNone(e.pick_slot(side, s))
+        e.slot_busy[0], e.slot_held[0] = False, own + [60, 61, 62]  # the turn has ended
+        self.assertIsNone(e.pick_slot(nxt, n))                      # its conversation is there, its turn is not yet
+        self.assertEqual(e.pick_slot([T, 5, 5, 5, T, 7, 8], Rq()), 1)   # and a new chat does not take that slot either
+        self.assertEqual(e.pick_slot(side, s), 0)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, side, s)
+        e.slot_held[0] = []
+        self.assertIsNone(e.pick_slot(nxt, n))                      # now it waits for the side request
+        e.slot_busy[0], e.slot_held[0] = False, side + [70, 71]
+        self.assertEqual(e.pick_slot(nxt, n), 0)
+        # a request that has gone (its client hung up) holds no place
+        e.slot_busy[0] = True
+        e._slot_claimed(0, nxt, n)
+        e.slot_held[0] = []
+        s2 = Rq()
+        side2 = nxt[:-3] + [T, 9, 10, 11, T, 7, 8]
+        self.assertIsNone(e.pick_slot(side2, s2))
+        e.slot_busy[0], e.slot_held[0] = False, nxt + [80, 81]
+        nxt2, n2 = nxt + [80, 81, T, 14, T, 7, 8], Rq()
+        self.assertIsNone(e.pick_slot(nxt2, n2))
+        s2.stop = True
+        self.assertEqual(e.pick_slot(nxt2, n2), 0)
+        # ... and one that is over gives its place up at once (_line_gone)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, nxt2, n2)
+        e.slot_busy[0], e.slot_held[0] = False, nxt2 + [90]
+        first, second = Rq(), Rq()
+        nxt3 = nxt2 + [90, T, 15, T, 7, 8]
+        self.assertEqual(e.pick_slot(nxt3, first), 0)               # it has not claimed the slot yet
+        self.assertIsNone(e.pick_slot(list(nxt3), second))
+        e.slot_cv = threading.Condition()                          # (the engine makes it when it starts)
+        e._line_gone(first)
+        self.assertEqual(e.pick_slot(list(nxt3), second), 0)
+
+    def test_a_side_request_joined_to_the_chats_last_message(self):
+        # this fork: after a TEXT message (a sub-agent's task, a message sent to it) the agent client's side question
+        # is a second text block of that message - one user turn here - so the two prompts part inside the message,
+        # not at a turn boundary.  It is the chat's line all the same: it waits for the chat's slot, which keeps a
+        # checkpoint at the start of that message (msg=N).  (A real run: 10 such requests, 8 read
+        # their whole conversation again and 7 took another chat's slot.)
+        T, U, NL, E = StrataEngine.TURN_ID, 900, 901, 902
+        e = self.engine(3)
+        self.assertEqual(e._msg_at([T, 1, E, NL, T, U, NL, 5, E, NL, T, 7, 8]), 0)     # no user turn known: no msg=N
+        e.USER_TURN = (T, U, NL)
+        hist = [T, 1, 2, 3, E, NL]                                  # the system turn
+        msg = [T, U, NL] + list(range(100, 140))                    # the chat's last message
+        own = hist + msg + [E, NL, T, 7, 8]                         # ... and the header of the answer being written
+        side = hist + msg + list(range(200, 230)) + [E, NL, T, 7, 8]    # the same message with the question joined
+        glued = hist + msg[:-1] + [777] + list(range(200, 230)) + [E, NL, T, 7, 8]   # (the join changed its last piece)
+        fork = hist + msg[:20] + list(range(300, 340)) + [E, NL, T, 7, 8]   # same history, another task: its own way
+        other = [T, 1, 2, 3, E, NL, T, U, NL, 40, 41, 42, E, NL, T, 7, 8]
+        self.assertEqual(e._msg_at(own), len(hist))
+        self.assertEqual(e._msg_at(hist + [T, 950, NL, 5, 6, E, NL, T, 7, 8]), 0)      # a tool turn: nobody adds to it
+        e.slot_held = [[], other + [50, 51], []]
+        self.assertEqual(e.pick_slot(own), 0)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, own)
+        self.assertEqual(e.slot_marks[0], [len(own) - 3, len(hist)])   # its turn boundary and its last message's start
+        self.assertIsNone(e.pick_slot(side))                        # neither the empty slot nor the other chat's
+        self.assertIsNone(e.pick_slot(glued))
+        self.assertEqual(e.pick_slot(fork), 2)                      # both go on with the message: two chats
+        # the turn has ended: the slot serves the side request from the start of the message
+        e.slot_busy[0], e.slot_held[0] = False, own + [60, 61, 62]
+        self.assertEqual(e.pick_slot(side), 0)
+        self.assertEqual(e.pick_slot(glued), 0)
+        self.assertEqual(e.pick_slot(fork), 2)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, side)
+        e.slot_held[0] = []
+        self.assertEqual(e.slot_marks[0], [len(side) - 3, len(hist)])
+        # the chat's next turn while the side request runs: it waits ...
+        nxt = own + [60, 61, 62, E, NL, T, 950, NL, 12, 13, E, NL, T, 7, 8]
+        self.assertIsNone(e.pick_slot(nxt))
+        # ... and afterwards the slot is still the chat's: it reads from the start of that message
+        e.slot_busy[0], e.slot_held[0] = False, side + [70, 71]
+        self.assertEqual(e.pick_slot(nxt), 0)
+        self.assertEqual(e.pick_slot(fork), 2)
+
+    def test_a_side_request_that_came_before_its_chat_had_a_slot(self):
+        # this fork: agents start together and their long prompts wait to be read one by one; a side request about a
+        # chat comes while that chat's own request still has no slot.  It follows that request, and has its place
+        # for the slot from the moment the chat takes it - else the chat ran on for several turns and the side
+        # request found no checkpoint to start from (a stress run: it read 19K tokens into another
+        # chat's slot, and that chat read its own conversation again)
+        class Rq:
+            def is_set(self):
+                return False
+        T = StrataEngine.TURN_ID
+        e = self.engine(2)
+        e.slot_cv = threading.Condition()                          # (the engine makes it when it starts)
+        chat = [T, 1, 2, 3, T, 4, 5, 6]
+        own = chat + [T, 7, 8]
+        side = chat + [T, 9, 10, 11, T, 7, 8]
+        nxt = own + [60, 61, 62, T, 12, 13, T, 7, 8]
+        other = [T, 1, 2, 3, T, 40, 41, 42, T, 7, 8]
+        e.slot_held = [[], other + [50, 51]]
+        e.slot_used = [1.0, 2.0]
+        o, s, n, x = Rq(), Rq(), Rq(), Rq()
+        e._line_arrive(own, o)                                      # both wait for the control lines
+        e._line_arrive(side, s)
+        e._line_arrive(other + [50, 51, T, 4, T, 7, 8], x)          # another chat follows nobody
+        self.assertIs(s._strata_follows, o)
+        self.assertFalse(hasattr(x, "_strata_follows"))
+        self.assertEqual(e.pick_slot(own, o), 0)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, own, o)
+        e.slot_held[0] = []
+        self.assertNotIn(id(o), e.line_queue)
+        # the turn ends before the side request has the control lines, and the chat's next turn comes
+        e.slot_busy[0], e.slot_held[0] = False, own + [60, 61, 62]
+        e._line_arrive(nxt, n)
+        self.assertIsNone(e.pick_slot(nxt, n))                      # the side request came first
+        self.assertEqual(e.pick_slot(side, s), 0)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, side, s)
+        e.slot_held[0] = []
+        e.slot_busy[0], e.slot_held[0] = False, side + [70, 71]
+        self.assertEqual(e.pick_slot(nxt, n), 0)
+        for r in (n, x):
+            e._line_gone(r)
+        self.assertEqual(e.line_queue, {})
+
+    def test_a_side_request_that_its_turn_overtook(self):
+        # this fork: the chat's next turn took the slot first after all (the side request's place had lapsed): the
+        # side request still belongs there - the slot keeps the checkpoint of the boundary it branches at
+        T = StrataEngine.TURN_ID
+        e = self.engine(2)
+        chat = [T, 1, 2, 3, T, 4, 5, 6]
+        own = chat + [T, 7, 8]
+        side = chat + [T, 9, 10, 11, T, 7, 8]
+        nxt = own + [60, 61, 62, T, 12, 13, T, 7, 8]
+        e.slot_held = [own + [60, 61, 62], [T, 1, 2, 3, T, 40, 41, 42, T, 7, 8, 50]]
+        e.slot_marks = [[8], [8]]
+        self.assertEqual(e.pick_slot(nxt), 0)
+        e.slot_busy[0] = True
+        e._slot_claimed(0, nxt)
+        e.slot_held[0] = []
+        self.assertEqual(e.slot_marks[0], [len(nxt) - 3, 8])
+        self.assertIsNone(e.pick_slot(side))
+        e.slot_busy[0], e.slot_held[0] = False, nxt + [80, 81]
+        self.assertEqual(e.pick_slot(side), 0)
+
+    def test_a_place_is_kept_while_every_slot_is_busy(self):
+        # this fork: with 8 agents on 8 slots a waiting side request sees no free slot at all; its place for its
+        # chat's slot is noted all the same (a stress run: the chat's next turn overtook it twice)
+        class Rq:
+            def is_set(self):
+                return False
+        T = StrataEngine.TURN_ID
+        e = self.engine(2)
+        chat = [T, 1, 2, 3, T, 4, 5, 6]
+        own = chat + [T, 7, 8]
+        side = chat + [T, 9, 10, 11, T, 7, 8]
+        nxt = own + [60, 61, 62, T, 12, 13, T, 7, 8]
+        for b, prompt in enumerate((own, [T, 1, 2, 3, T, 40, 41, 42, T, 7, 8])):
+            e.slot_busy[b] = True
+            e._slot_claimed(b, prompt)
+        s = Rq()
+        self.assertIsNone(e.pick_slot(side, s))                     # no slot is free
+        e.slot_busy[0], e.slot_held[0] = False, own + [60, 61, 62]
+        self.assertIsNone(e.pick_slot(nxt, Rq()))
+        self.assertEqual(e.pick_slot(side, s), 0)
+
+    def test_a_fork_that_goes_on_gets_a_slot_of_its_own(self):
+        # this fork: two sub-agents forked from one conversation (the same history, then each its own message) are
+        # not one line: the second neither waits for the first one's slot nor takes it over when that is free
+        T, U, A = StrataEngine.TURN_ID, 90, 91
+        e = self.engine(3)
+        parent = [T, U, 1, 2, T, A, 30, 31]                         # a prompt and its answer (it starts the forks)
+        fork_a = parent + [T, U, 40, 41, T, A]
+        fork_b = parent + [T, U, 50, 51, T, A]
+        e.slot_held[0] = list(parent)
+        e.slot_marks = [[4], [], []]
+        self.assertEqual(e.pick_slot(fork_a), 0)                    # the first one goes on in the parent's slot
+        e.slot_busy[0] = True
+        e._slot_claimed(0, fork_a)
+        e.slot_held[0] = []
+        self.assertEqual(e.pick_slot(fork_b), 1)
+        e.slot_busy[0], e.slot_held[0] = False, fork_a + [60, 61]
+        self.assertEqual(e.pick_slot(fork_b), 1)
+        back = parent + [T, U, 70, T, A]                            # the parent's own next turn: no line of theirs either
+        self.assertEqual(e.pick_slot(back), 1)
 
 
 class FakeEngineCase(unittest.TestCase):

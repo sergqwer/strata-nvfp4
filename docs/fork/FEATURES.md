@@ -51,6 +51,10 @@ Each change was measured (first-token KL against a reference, interleaved speed 
   `tools/draft_vocab.py --add cjk` builds upstream's CJK subset
   ([Upstream 0.1.28 merged](../NVFP4.md#upstream-0128-merged-2026-09-30)).
 - **The server starts a fresh engine after a reply of "!"** ([Troubleshooting](TROUBLESHOOTING.md#if-a-reply-turns-into-)).
+- **Dialog caches that know an agent client's chats** (0.2.15-nvfp4.12): chats at rest leave the RAM cache before chats that wait
+  for a tool, progress summaries take no place, a chat keeps its slot, and conversations with pictures are reused
+  ([Details](../DETAILS.md), [Batching](../BATCHING.md#agent-clients-a-chat-keeps-its-slot)).
+- **Pause with the VRAM lent to another program** (0.2.15-nvfp4.11, [How it works](../VRAM_ELASTIC.md)).
 - **Long dialogs decode faster on RTX 50** (0.2.15-nvfp4.5): past 24,576 cells the indexer scores its blocks with a
   kernel that reads each pooled key once for the whole draft window, plus a faster drafter attention and K/V resolve;
   RTX 5090, JSON +13% at 256-370K tokens and +4-6% at 32-128K, prose +2-6%, the same text

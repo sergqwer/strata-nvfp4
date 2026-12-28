@@ -367,6 +367,18 @@ class ContextOverflow(ValueError):
 # The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
 # token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.
 RATE_WINDOW_S = 2.0
+# this fork, the Monitor's table of chats: a prompt that reused this many tokens fewer than its chat's previous prompt
+# held was read again (a last turn that the template renders differently costs less than this)
+REREAD_MIN = 1024
+
+
+def rate_now(rate):
+    """This fork, the table of chats: tokens per second over a request's last notes (its rate window), or None."""
+    try:
+        (t0, n0), (t1, n1) = rate[0], rate[-1]
+        return round((n1 - n0) / (t1 - t0), 1) if t1 > t0 else None
+    except (IndexError, TypeError, ValueError):
+        return None
 RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean so far, with the span floored here
 # #481: a running request whose engine prints nothing (no T, PP or any other line) for this long has lost step with the
 # server (the engine's main thread waits, untimed, for its next command): the engine is ended and the request fails;
@@ -1725,6 +1737,55 @@ class StrataEngine:
                 if line.startswith("VOK "):
                     return int(line.split()[1])
 
+    def audit(self, timeout: float = 900.0) -> str:
+        """This fork, POST /v1/audit: `AUDIT` between requests (the caller holds the service's FIFO): the engine
+        audits its expert cache once (VRAM slots vs RAM vs experts.bin, the table, chunks mapped twice) and writes the report
+        to its log -> its answer ("done"); ValueError with the engine's reason, EngineDied when it ended."""
+        with self._exclusive_control():
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            self.proc.stdin.write("AUDIT\n")
+            self.proc.stdin.flush()
+            deadline = self.engine_clock() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - self.engine_clock()))
+                except queue.Empty:
+                    if self.engine_clock() < deadline:
+                        continue                         # a pause (POST /v1/pause) took part of the wait
+                    raise EngineDied("the engine did not answer the AUDIT command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ERR"):
+                    raise ValueError(line[4:].strip() or "the engine refused the audit")
+                if line.startswith("AUDIT "):
+                    return line[6:].strip()
+
+    def regraph(self, timeout: float = 120.0) -> int:
+        """This fork, POST /v1/regraph: `REGRAPH` between requests (the caller holds the service's FIFO): the
+        engine frees its window graphs, and the next windows capture them again -> how many it freed."""
+        with self._exclusive_control():
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            self.proc.stdin.write("REGRAPH\n")
+            self.proc.stdin.flush()
+            deadline = self.engine_clock() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - self.engine_clock()))
+                except queue.Empty:
+                    if self.engine_clock() < deadline:
+                        continue                         # a pause (POST /v1/pause) took part of the wait
+                    raise EngineDied("the engine did not answer the REGRAPH command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ERR"):
+                    raise ValueError(line[4:].strip() or "the engine refused REGRAPH")
+                if line.startswith("REGRAPH "):
+                    return int(line.split()[1])
+
     def _vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
@@ -2287,11 +2348,12 @@ class StrataEngine:
                     continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
                     continue
-                slot = self.pick_slot(prompt)
-                if slot is None:
-                    break
+                slot = self.pick_slot(prompt, rq)
+                if slot is None:                # (this fork: no free slot - or this one waits for its chat's slot)
+                    continue
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
+                self._slot_claimed(slot, prompt, rq)
                 self.slot_held[slot] = []
                 rq._strata_preslot = slot
                 rq._strata_co = True
@@ -2357,6 +2419,9 @@ class StrataEngine:
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
+        msg_at = self._msg_at(prompt)                   # this fork: the start of the last message, when a user turn
+        if msg_at:
+            keys0 += f" msg={msg_at}"                   # (an engine without the key skips it)
 
         def leg_keys() -> str:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
@@ -2368,9 +2433,15 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
-        ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+        self._line_arrive(prompt, cancel)               # this fork: its place for the slot of its chat (pick_slot)
+        try:
+            ok = yield from self._take_control(cancel, len(prompt), new=True,
+                                               prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+        except BaseException:
+            self._line_gone(cancel)
+            raise
         if not ok:
+            self._line_gone(cancel)
             self._release_preslot(cancel)
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -2441,10 +2512,11 @@ class StrataEngine:
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 not long_req and self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
-                                reserved = self.pick_slot(prompt)
+                                reserved = self.pick_slot(prompt, cancel)
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
+                                    self._slot_claimed(reserved, prompt, cancel)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
                     for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way,
@@ -2494,10 +2566,11 @@ class StrataEngine:
                             if deadline is not None and time.monotonic() >= deadline:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt)
+                                slot = self.pick_slot(prompt, cancel)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
+                                    self._slot_claimed(slot, prompt, cancel)
                                     if admit_wait:
                                         admit_wait = False
                                         self.admitting = max(0, self.admitting - 1)
@@ -2512,7 +2585,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt) is None:
+                                if self.pick_slot(prompt, cancel) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2523,7 +2596,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None:
+                                if self.pick_slot(prompt, cancel) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -2555,7 +2628,9 @@ class StrataEngine:
                     head = f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"BGEN {slot} {left}{leg_keys()}{pf}"
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
-                            "started": time.time(), "first_token": None}
+                            "started": time.time(), "first_token": None,
+                            # /metrics, the table of chats: the request's own status (its chat, what it is doing)
+                            "status": getattr(cancel, "_strata_status", None), "reused": None, "read_ms": None}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
@@ -2602,7 +2677,7 @@ class StrataEngine:
                         if self._ctl_erred and str(e).startswith("BGEN-LONG:") and not cancel.is_set():
                             # this fork, --batch-max-context: longer than a slot - alone on the solo path (above)
                             print(f"[strata] parallel: {e}; it runs alone on the solo path", flush=True)
-                            self.slot_live[slot] = None
+                            self._slot_rest(slot)
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
@@ -2623,7 +2698,7 @@ class StrataEngine:
                         if refused > self.BGEN_REFUSALS_MAX:
                             raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
                                       retry_after=5) from e
-                        self.slot_live[slot] = None
+                        self._slot_rest(slot)
                         self.slot_held[slot] = []
                         phase = "none"
                         self._ctl_erred = False
@@ -2646,6 +2721,10 @@ class StrataEngine:
                 if relong:                                  # BGEN-LONG: alone on the solo path (the lines are held)
                     relong = False
                     continue
+                # the table of chats: what this request's prompt reused.  Its first read's count: a solo leg that
+                # moves to a slot "reuses" there what it has just read.  (This admission's DONE: the lines are still held.)
+                adm = self.last if isinstance(self.last, dict) else {}
+                live.update(reused=reused0 if reused0 is not None else adm.get("reused"), read_ms=adm.get("prompt_ms"))
                 self.ctl.release()
                 holding = False
                 if not cont:
@@ -2697,7 +2776,7 @@ class StrataEngine:
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
-                            self.slot_live[slot] = None
+                            self._slot_rest(slot)
                             self.slot_used[slot] = time.time()
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
@@ -2769,13 +2848,14 @@ class StrataEngine:
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
+            self._line_gone(cancel)                     # (this fork)
             if reserved is not None and same:
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_claims.discard(reserved)
                     self.slot_cv.notify_all()
             if slot is not None and same and not handed:
-                self.slot_live[slot] = None
+                self._slot_rest(slot)
                 self.slot_used[slot] = time.time()
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
@@ -2800,10 +2880,236 @@ class StrataEngine:
     BRANCH_BOUNDARY_MIN = 8192   # the engine's message-boundary checkpoint (STRATA_CACHE_MESSAGE_BOUNDARY) starts at this many tokens
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
-    def pick_slot(self, prompt: list[int]) -> int | None:
+    LINE_WAIT_S = 30.0      # this fork: how long a request's place in the queue for its chat's slot lasts unrenewed
+    USER_TURN = ()          # this fork: the ids of "<|im_start|>user\n" (Service sets them; empty: no msg=N is sent)
+    MSG_END_SPAN = 5        # this fork: a message "ends here" when the next <|im_start|> comes within this many tokens
+
+    def _msg_at(self, prompt: list[int]) -> int:
+        """This fork: where the prompt's last message starts when that message is a user turn - the <|im_start|> before
+        the prompt's last one (the assistant header) - else 0.  An agent client sends its side question as a second
+        text block of the chat's last user message, which is ONE user turn here: that prompt parts from the chat's
+        inside the message, below the turn checkpoint.  The engine is asked for a checkpoint at the message's start too
+        (msg=N) and a slot keeps it, so such a request - and the chat's next turn after it - reads the message again
+        and not the conversation."""
+        ut = self.USER_TURN
+        if not ut:
+            return 0
+        t = m = -1
+        for i in range(len(prompt) - 1, 0, -1):
+            if prompt[i] == self.TURN_ID:
+                if t < 0:
+                    t = i
+                else:
+                    m = i
+                    break
+        return m if m > 0 and tuple(prompt[m:m + len(ut)]) == tuple(ut) else 0
+
+    @staticmethod
+    def _agree(p: list[int], q: list[int]) -> int:
+        """How many leading tokens two prompts share (slice compares: they reach 100k tokens)."""
+        lo, hi = 0, min(len(p), len(q))
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if p[:mid] == q[:mid]:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def _adds_to_message(self, p: list[int], q: list[int], m: int, lo: int) -> bool:
+        """This fork: `p` and `q` share `lo` tokens - the <|im_start|> at `m` among them and none after it - so they
+        part inside the message that starts at m.  True when one of them ends that message there (its next
+        <|im_start|> follows within MSG_END_SPAN tokens: the end of turn, a newline, the next header - and a token or
+        two where the join changed the last word's pieces) and the other goes on with it: the second is the first with
+        something added to its last message.  Two prompts that both go on (forks of one history with different
+        tasks) are not that."""
+        if not (0 < m < lo - 1 and lo < min(len(p), len(q))) or self.TURN_ID in p[m + 1:lo]:
+            return False
+        s = self.MSG_END_SPAN
+        return (self.TURN_ID in p[lo:lo + s]) != (self.TURN_ID in q[lo:lo + s])
+
+    def _slot_claimed(self, slot: int, prompt: list[int], rq=None) -> None:
+        """This fork (the caller holds slot_cv; the slot's held tokens are still in place): `prompt` is about to be read
+        into `slot`.  Keeps what pick_slot needs while the slot is busy - the prompt and its request - and the turn
+        boundaries the slot's sessions will hold a checkpoint of: this prompt's own (its last <|im_start|>), the start
+        of its last message when that is a user turn (msg=N), and the deepest one of the stream it replaces that this
+        prompt still starts with (the engine keeps them: STRATA_SLOT_KEEP_BRANCH)."""
+        try:
+            d = self.__dict__
+            marks = d.setdefault("slot_marks", [[] for _ in range(self.batch)])
+            runs = d.setdefault("slot_run", [None] * self.batch)
+            epochs = d.setdefault("slot_epoch", [0] * self.batch)
+            waits = d.setdefault("slot_waits", [{} for _ in range(self.batch)])
+            old, t = self.slot_held[slot], None
+            for i in range(len(prompt) - 1, -1, -1):
+                if prompt[i] == self.TURN_ID:
+                    t = i
+                    break
+            top = len(prompt) if t is None else t
+            keep = next((m for m in marks[slot] if 0 < m < top and m <= len(old) and old[:m] == prompt[:m]), None)
+            ms = []
+            for m in (t, self._msg_at(prompt), keep):
+                if m and m not in ms:
+                    ms.append(m)
+            marks[slot] = ms
+            epochs[slot] += 1
+            runs[slot] = (prompt, rq)
+            if rq is not None:
+                for w in waits:                         # it has its slot: it waits for none
+                    w.pop(id(rq), None)
+                queue = d.get("line_queue")
+                if queue:
+                    queue.pop(id(rq), None)
+                    now = time.monotonic()
+                    for orq, _, at in queue.values():   # requests of its chat that came while it had no slot yet:
+                        if getattr(orq, "_strata_follows", None) is rq:     # their place for this slot, since then
+                            waits[slot].setdefault(id(orq), [orq, at, now])
+        except Exception:                               # hints for pick_slot only: never a reason to fail a request
+            pass
+
+    def _line_at(self, p: list[int], q: list[int], marks) -> int:
+        """This fork: prompt `p` and the prompt `q` that a busy slot is answering are one chat line when they part right
+        after an <|im_start|> both have at one of that slot's turn boundaries (`marks`) - one of them answers there, the
+        other adds a message.  That is an agent client's side request about a running sub-agent (the same messages
+        plus one from the user, sent while the turn is being answered: its progress summary), or the chat's own turn
+        coming back while such a request runs.  They are one line too when they part INSIDE the message that starts at
+        such a boundary and one of them only adds to it (_adds_to_message): the same side request after a text message,
+        which the client joins to that message.  Returns the boundary, or 0: another chat, the same prompt again, or a
+        fork that goes its own way (it parts from its origin inside a message, and gets a slot of its own as before)."""
+        n = min(len(p), len(q))
+        lo = None
+        for m in marks or ():
+            if not (0 < m < n - 1 and p[m] == self.TURN_ID and q[m] == self.TURN_ID
+                    and p[max(0, m - 32):m] == q[max(0, m - 32):m] and p[:m] == q[:m]):
+                continue
+            if p[m + 1] != q[m + 1]:
+                return m
+            if lo is None:
+                lo = self._agree(p, q)
+            if self._adds_to_message(p, q, m, lo):
+                return m
+        return 0
+
+    def _line_runs(self, prompt: list[int], rq=None) -> int:
+        """This fork (the caller holds slot_cv): how deep into `prompt` a BUSY slot's sessions hold its chat line - the
+        turn boundary both share (_line_at) - or 0.  The request then waits for that slot: in any other one it would
+        overwrite another chat, which reads its whole conversation again at its next turn and takes a third chat's slot
+        (8 agents on 8 slots).  It is noted as waiting for the slot, in the order of arrival, so the slot
+        is not taken from under it when it frees (pick_slot)."""
+        d = self.__dict__
+        runs, marks, epochs, waits = d.get("slot_run"), d.get("slot_marks"), d.get("slot_epoch"), d.get("slot_waits")
+        if not runs:
+            return 0
+        memo = getattr(rq, "_strata_lines", None) if rq is not None else None
+        if rq is not None and memo is None:
+            memo = {}
+            try:
+                rq._strata_lines = memo
+            except AttributeError:
+                memo = None
+        now, deep = time.monotonic(), 0
+        for b in range(self.batch):
+            run = runs[b]
+            if not self.slot_busy[b] or run is None or run[0] is prompt or (rq is not None and run[1] is rq):
+                continue
+            key = (b, epochs[b], len(prompt))
+            m = memo.get(key) if memo is not None else None
+            if m is None:
+                m = self._line_at(prompt, run[0], marks[b])
+                if memo is not None:
+                    memo[key] = m
+            if rq is not None:
+                if m:
+                    e = waits[b].get(id(rq))
+                    if e is None:
+                        waits[b][id(rq)] = [rq, now, now]
+                    else:
+                        e[2] = now
+                else:
+                    waits[b].pop(id(rq), None)
+            deep = max(deep, m)
+        return deep
+
+    def _promised(self, b: int, rq=None) -> bool:
+        """This fork (the caller holds slot_cv): free slot `b` is awaited by a request of the chat it holds that came
+        before this one (_line_runs, _line_turn).  A place lasts LINE_WAIT_S unrenewed (the request looks again at
+        least every second while it waits for a slot) and ends with the request (_line_gone)."""
+        w = (self.__dict__.get("slot_waits") or [None] * (b + 1))[b]
+        if not w:
+            return False
+        now = time.monotonic()
+        for k in [k for k, e in w.items() if now - e[2] > self.LINE_WAIT_S or getattr(e[0], "is_set", bool)()]:
+            del w[k]
+        return bool(w) and min(w.values(), key=lambda e: e[1])[0] is not rq
+
+    def _line_turn(self, b: int, rq=None) -> bool:
+        """This fork (the caller holds slot_cv): free slot `b` holds the chat of request `rq`.  Notes its place there
+        (one free slot per request: its best one now) and says whether it is the first: requests of one chat take
+        their slot in the order they came.  Without it the chat's next turn - sent the moment its last one ends -
+        took the slot from under a side request that had waited for it, turn after turn, until the slot held no
+        checkpoint that one could start from."""
+        if rq is not None:
+            waits = self.__dict__.setdefault("slot_waits", [{} for _ in range(self.batch)])
+            now = time.monotonic()
+            for x in range(self.batch):
+                if x != b and not self.slot_busy[x]:
+                    waits[x].pop(id(rq), None)
+            e = waits[b].get(id(rq))
+            if e is None:
+                waits[b][id(rq)] = [rq, now, now]
+            else:
+                e[2] = now
+        return not self._promised(b, rq)
+
+    def _line_arrive(self, prompt: list[int], rq) -> None:
+        """This fork: a request has come.  Its place for its chat's slot is noted now (pick_slot does it), before it
+        waits for the control lines - a later request of the chat may get those first.  And when an earlier request of
+        its chat has come but has no slot yet (several long prompts wait to be read: agents starting together), this
+        one follows it: it gets its place for that slot the moment the other takes it (_slot_claimed).  Without that
+        the side request found its chat several turns on and no checkpoint to start from, read the whole conversation
+        into another chat's slot, and that chat read its own again (a stress run)."""
+        try:
+            with self.slot_cv:
+                self.pick_slot(prompt, rq)
+                if rq is None:
+                    return
+                queue = self.__dict__.setdefault("line_queue", {})
+                now = time.monotonic()
+                for k in [k for k, e in queue.items() if now - e[2] > 900.0 or getattr(e[0], "is_set", bool)()]:
+                    del queue[k]                        # (a request leaves at its slot or its end: these went neither way)
+                for orq, op, _ in queue.values():
+                    t = next((i for i in range(len(op) - 1, 0, -1) if op[i] == self.TURN_ID), 0)
+                    if orq is not rq and self._line_at(prompt, op, [m for m in (t, self._msg_at(op)) if m]):
+                        try:
+                            rq._strata_follows = orq
+                        except AttributeError:
+                            pass
+                        break
+                queue[id(rq)] = (rq, prompt, now)
+        except Exception:                               # the order only: never a reason to fail a request
+            pass
+
+    def _line_gone(self, rq) -> None:
+        """This fork: a request is over (answered, failed or given up): it holds no place for a slot any more."""
+        try:
+            with self.slot_cv:
+                gone = 0
+                (self.__dict__.get("line_queue") or {}).pop(id(rq), None)
+                for w in self.__dict__.get("slot_waits") or ():
+                    gone += w.pop(id(rq), None) is not None
+                if gone:
+                    self.slot_cv.notify_all()
+        except Exception:
+            pass
+
+    def pick_slot(self, prompt: list[int], rq=None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
-        conversations other slots hold stay for their next turns.  None: every slot is busy."""
+        conversations other slots hold stay for their next turns.  None: every slot is busy - or, this fork, the
+        request (`rq`) waits for the busy slot of its chat line (_line_runs) or for its turn in a free one."""
+        # this fork: the chat line of this prompt is being answered in a busy slot, which holds it `deep` tokens far
+        # (looked up first: it also renews the request's place in the queue for that slot, free slots or none)
+        deep = self._line_runs(prompt, rq)
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
@@ -2850,6 +3156,15 @@ class StrataEngine:
             last = len(h) - 1 - h[::-1].index(self.TURN_ID)
             if 0 < last < len(prompt) and last <= lo:
                 return last
+            # this fork: the other boundaries whose checkpoints the slot's sessions keep (STRATA_SLOT_KEEP_BRANCH) - the
+            # turn boundary before that one, for a prompt that parts from the held tokens right after it (the chat's own
+            # next turn after a side request ran in its slot, or a side request that this turn overtook), and the start
+            # of the last message, for a prompt that parts from them inside it where one of the two only adds to that
+            # message (the same pair after a text message)
+            for m in (self.__dict__.get("slot_marks") or [[]] * self.batch)[b]:
+                if 0 < m < min(lo, len(prompt) - 1) and prompt[m] == self.TURN_ID and (
+                        (lo == m + 1 and m != last) or self._adds_to_message(prompt, h, m, lo)):
+                    return m
             # a branch: the same history with the last question replaced agrees with the held stream only up to an
             # EARLIER message boundary, where the engine may hold a checkpoint of this chat
             # (STRATA_CACHE_MESSAGE_BOUNDARY, prefixes of at least BRANCH_BOUNDARY_MIN tokens).  The engine finds that
@@ -2868,8 +3183,14 @@ class StrataEngine:
             return i
         best = max(free, key=held_prefix)
         # without --batch-groups a held prefix of any length is taken, as before
-        if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
-            return best
+        if held_prefix(best) >= max(deep, self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
+            # (this fork: a request of this chat that came before this one goes first, this one after it)
+            return best if self._line_turn(best, rq) else None
+        if deep:
+            return None                                 # it waits for that slot: a free one serves less of it
+        free = [b for b in free if not self._promised(b, rq)]   # (a slot somebody waits for is no place for another chat)
+        if not free:
+            return None
         # with --batch-groups: the group with the fewest busy slots first, so the requests spread over the
         # pipeline's stages (two requests in one group leave the other stage idle); then empty, then least recent
         busy_in = {}
@@ -2879,19 +3200,64 @@ class StrataEngine:
         return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
                                         bool(self.slot_held[b]), self.slot_used[b]))
 
+    def _slot_rest(self, slot: int) -> None:
+        """A slot's request is over: /metrics keeps what it was - its chat, its prompt, what that reused, its speed -
+        while the slot holds the conversation for a next turn."""
+        r = self.slot_live[slot]
+        self.slot_live[slot] = None
+        if r is None:
+            return
+        try:                                            # (kept beside the engine's own fields: any way it was built)
+            ft, now = r.get("first_token"), time.time()
+            self.__dict__.setdefault("slot_last", [None] * len(self.slot_live))[slot] = {
+                "status": (r.get("status") or ({}, None))[0] or {}, "prompt_tokens": r.get("prompt_tokens"),
+                "reused": r.get("reused"), "read_ms": r.get("read_ms"), "generated": r.get("generated"),
+                "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft and r.get("generated") else None}
+        except Exception:                               # the Monitor's figures must never fail a request
+            pass
+
     def slots_view(self) -> list[dict]:
-        """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
+        """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding - and, this
+        fork, whose chat it is: the chat's name and id, what it is doing now, the context the slot holds, what its
+        prompt reused and its own speed."""
         now, view = time.time(), []
+        slot_last, used = self.__dict__.get("slot_last") or [None] * self.batch, getattr(self, "slot_used", None)
         for b in range(self.batch):
             r = self.slot_live[b]
             if r is None:
-                view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
+                held = len(self.slot_held[b])
+                last = (slot_last[b] or {}) if held else {}
+                st = last.get("status") or {}
+                fin = st.get("final") or {}         # the request's own figures, once the HTTP layer has settled it
+                row = {"slot": b, "state": "idle", "held_tokens": held, "context_tokens": held,
+                       "label": st.get("label"), "chat": st.get("chat"), "last": None,
+                       "idle_s": round(now - used[b], 1) if used and used[b] else None}
+                if last:
+                    row["last"] = {"prompt_tokens": fin.get("prompt_tokens", last.get("prompt_tokens")),
+                                   "reused": fin.get("reused", last.get("reused")),
+                                   "read_ms": fin.get("prompt_ms", last.get("read_ms")),
+                                   "generated": fin.get("output_tokens", last.get("generated")),
+                                   "tok_s": fin.get("tok_s") or last.get("tok_s"),
+                                   "lost": fin.get("lost"), "finish": fin.get("finish")}
+                view.append(row)
                 continue
             ft = r.get("first_token")
+            st, rate = r.get("status") or ({}, None)
+            st = st or {}
+            phase = "reading the prompt" if r["state"] == "reading" else st.get("phase")
+            if r["state"] != "reading" and phase == "reading the prompt":
+                phase = "generating"                # admitted, its first token is on the way
+            sft = st.get("first_token")
             view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
-                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None,
+                         "request_id": r.get("request_id"), "context_tokens": r["prompt_tokens"] + r["generated"],
+                         "label": st.get("label"), "chat": st.get("chat"), "phase": phase, "tool": st.get("tool"),
+                         "tail": (st.get("tail") or "")[-160:] or None,
+                         "reused": r.get("reused"), "read_ms": r.get("read_ms"), "tok_s_now": rate_now(rate),
+                         # the request's own average, from its first token (a leg outside the slots included)
+                         "tok_s_req": round((st.get("generated") or 0) / max(1e-6, now - sft), 1) if sft else None})
         return view
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
@@ -5318,6 +5684,12 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        try:    # this fork: how a user turn starts, in ids - the batch engine's msg=N (StrataEngine._msg_at)
+            ut = list(tokenizer.encode("<|im_start|>user\n", parse_special=True))
+            if 2 <= len(ut) <= 4 and ut[0] == getattr(engine, "TURN_ID", None):
+                engine.USER_TURN = tuple(ut)
+        except Exception:                                # (a test's tokenizer or engine: no msg=N then)
+            pass
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -5969,6 +6341,40 @@ class Service:
                 ctl.release()
             self.fifo.release()
 
+    def audit(self) -> dict:
+        """This fork, POST /v1/audit: the engine's expert-cache audit on demand, between
+        requests - a request that is running finishes first (up to vram_wait_s).  The report is in the engine's log."""
+        if not hasattr(self.engine, "audit"):
+            raise ValueError("this engine cannot audit its expert cache")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise ModelBusy("a request is still running; try again when it has finished")
+        try:
+            if not self.loaded():
+                return {"status": "not loaded"}
+            t0 = time.time()
+            out = self.engine.audit()
+            secs = round(time.time() - t0, 1)
+            print(f"[strata] expert cache audit: {out} in {secs} s (the report is in the engine's log)", flush=True)
+            return {"status": out, "seconds": secs}
+        finally:
+            self.fifo.release()
+
+    def regraph(self) -> dict:
+        """This fork, POST /v1/regraph: the engine frees its window graphs between requests (a request that is
+        running finishes first, up to vram_wait_s); the next windows capture them again from the buffers as they are now."""
+        if not hasattr(self.engine, "regraph"):
+            raise ValueError("this engine cannot free its window graphs")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise ModelBusy("a request is still running; try again when it has finished")
+        try:
+            if not self.loaded():
+                return {"status": "not loaded"}
+            n = self.engine.regraph()
+            print(f"[strata] REGRAPH: the engine freed {n} window graphs; the next windows capture them again", flush=True)
+            return {"status": "done", "freed": n}
+        finally:
+            self.fifo.release()
+
     def _say_died(self, e: Exception) -> None:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
@@ -6245,6 +6651,147 @@ class Service:
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
+    def chat_label(self, ids) -> tuple:
+        """This fork, the Monitor's table of chats: a name for the conversation a prompt belongs to - the start of its
+        first user message, without an agent client's <system-reminder> blocks - and a short id of that message.
+        Every turn of one chat has the same pair, and so has a side request that forks it.  (None, None): no name."""
+        try:
+            turn = getattr(self.engine, "TURN_ID", None)
+            if turn is None:
+                return None, None
+            at = -1
+            for _ in range(4):                          # the system prompt's turn, then the first user turn
+                at = ids.index(turn, at + 1)
+                if "user" in self.tok.decode(list(ids[at:at + 4])):
+                    break
+            else:
+                return None, None
+            try:
+                end = ids.index(turn, at + 1)
+            except ValueError:
+                end = len(ids)
+            part = list(ids[at:min(end, at + 40000)])
+            key = hashlib.blake2s(struct.pack("%dq" % len(part), *part), digest_size=8).hexdigest()
+            cache = self.__dict__.setdefault("_chat_labels", {})
+            hit = cache.get(key)
+            if hit is None:
+                text = self.tok.decode(part)
+                text = re.sub(r"<system-reminder>.*?(?:</system-reminder>|$)", " ", text, flags=re.S)
+                text = re.sub(r"<\|im_start\|>user|<\|[a-z_0-9]+\|>", " ", text)
+                text = " ".join(text.split())
+                hit = (text[:96] or None, key[:4])
+                if len(cache) > 256:
+                    cache.clear()
+                cache[key] = hit
+            return hit
+        except Exception:                               # a name for the Monitor must never fail a request
+            return None, None
+
+    def _chat_done(self, st, prompt_tokens, last, output_tokens, finish) -> None:
+        """This fork, the table of chats: a finished request's own figures for its slot's row, and its chat's running
+        count of what it read again - a prompt that reused fewer tokens than the chat's previous prompt held (its slot
+        was taken while it waited, or its beginning changed).  Called with status_lock held."""
+        try:
+            reused = int(last.get("reused") or 0)
+            gen, dms = last.get("generated"), last.get("decode_ms")
+            fin = {"prompt_tokens": prompt_tokens, "reused": reused, "output_tokens": output_tokens,
+                   "prompt_ms": last.get("prompt_ms"), "finish": finish, "lost": 0,
+                   "tok_s": round(gen / (dms / 1000), 1) if (gen or 0) >= 2 and dms else None}
+            chat = st.get("chat")
+            if chat and prompt_tokens:
+                chats = self.__dict__.setdefault("_chats", {})
+                if chat not in chats and len(chats) > 512:
+                    chats.clear()
+                c = chats.setdefault(chat, {"requests": 0, "prompt_max": 0, "rereads": 0, "reread_tokens": 0})
+                lost = min(c["prompt_max"], prompt_tokens) - reused
+                if lost >= REREAD_MIN:
+                    c["rereads"] += 1
+                    c["reread_tokens"] += lost
+                    fin["lost"] = lost
+                c["requests"] += 1
+                c["prompt_max"] = max(c["prompt_max"], prompt_tokens)
+                c.update(label=st.get("label"), last_at=time.time(), context=prompt_tokens + output_tokens, last=fin)
+            st["final"] = fin
+        except Exception as e:                          # the Monitor's figures must never fail a request
+            st["final_error"] = repr(e)[:200]
+
+    def kv_placement(self) -> dict | None:
+        """This fork, the table of chats: where the K/V lives, as the engine's own log says at its start.  With KV
+        streaming every cell is in pinned RAM and VRAM keeps a window of them per QSA layer: `slot_vram_cells` of each
+        batch slot's `slot_cells`.  None: no streaming (the K/V is in VRAM), or no log."""
+        path, start = getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None) or 0
+        if not path:
+            return None
+        c = self.__dict__.setdefault("_kv_place", {"start": None, "facts": None, "at": 0.0, "tries": 0})
+        now = time.time()
+        try:
+            if c["start"] != start:                     # another start of the engine
+                c.update(start=start, facts=None, at=0.0, tries=0)
+            if now - c["at"] > 2.0 and (c["facts"] is None or ("slot_cells" not in c["facts"] and c["tries"] < 60)):
+                c["at"], c["tries"] = now, c["tries"] + 1
+                with open(path, "rb") as fh:
+                    fh.seek(start)
+                    head = fh.read(1 << 20).decode("utf-8", "replace")
+                m = re.search(r"KV streaming: (\d+) of (\d+) cells per QSA layer in VRAM, the K/V in ([\d.]+) GiB of pinned RAM", head)
+                if m:
+                    facts = {"main_vram_cells": int(m[1]), "main_cells": int(m[2]),
+                             "main_ram_bytes": int(float(m[3]) * 1073741824),
+                             "bytes_per_cell": float(m[3]) * 1073741824 / max(1, int(m[2]))}
+                    s = re.search(r"--batch: (\d+) slot sessions on \S+ \(([\d.]+) GiB each, (\d+) cells", head)
+                    if s:
+                        v = re.search(r"--batch: each slot streams its K/V: (\d+) cells a QSA layer in VRAM", head)
+                        facts.update(slot_cells=int(s[3]), slot_vram_gib=float(s[2]), slot_vram_cells=int(v[1]) if v else None)
+                    c["facts"] = facts
+        except (OSError, ValueError):
+            return None
+        return dict(c["facts"]) if c["facts"] else None
+
+    def _chats_view(self, live: dict, slots: list) -> None:
+        """This fork, the table of chats: what /metrics adds to the slots' rows - where each chat's K/V lives and what
+        the chat has read again so far - with the requests running outside the slots (`chats_wait`: in the queue, or
+        alone on the solo path) and the chats that hold no slot now (`chats_out`: their next turn reads them again)."""
+        try:
+            kv = self.kv_placement()
+            with self.status_lock:
+                chats = {k: dict(v) for k, v in self.__dict__.get("_chats", {}).items()}
+                flying = [(dict(st), rate) for st, rate in self.live_reqs.values()]
+            now, held = time.time(), set()
+            totals = lambda c: {k: c[k] for k in ("requests", "rereads", "reread_tokens")}   # noqa: E731
+            for x in slots:
+                ctx = x.get("context_tokens") or 0
+                if kv and kv.get("slot_vram_cells"):
+                    x["kv_ram_mib"] = round(ctx * kv["bytes_per_cell"] / 1048576.0, 1)
+                    x["kv_vram_cells"] = min(ctx, kv["slot_vram_cells"])
+                held.add(x.get("chat"))
+                c = chats.get(x.get("chat"))
+                if c:
+                    x["chat_totals"] = totals(c)
+                    if x["state"] != "idle" and x.get("reused") is not None:
+                        lost = min(c["prompt_max"], x.get("prompt_tokens") or 0) - x["reused"]
+                        x["lost"] = lost if lost >= REREAD_MIN else 0
+            in_slot, wait = {x.get("request_id") for x in slots}, []
+            for st, rate in flying:
+                if not st.get("busy") or st.get("request_id") in in_slot:
+                    continue
+                held.add(st.get("chat"))
+                c = chats.get(st.get("chat"))
+                wait.append({"chat": st.get("chat"), "label": st.get("label"), "phase": st.get("phase"),
+                             "prompt_tokens": st.get("prompt_tokens"), "generated": st.get("generated"),
+                             "elapsed_s": round(now - st["started"], 1) if st.get("started") else None,
+                             "tok_s_now": rate_now(rate) if st.get("first_token") else None,
+                             "tail": (st.get("tail") or "")[-160:] or None, "chat_totals": totals(c) if c else None})
+            out = [{"chat": k, "label": c.get("label"), "context_tokens": c.get("context"),
+                    "idle_s": round(now - c["last_at"], 1), "last": c.get("last"), "chat_totals": totals(c)}
+                   for k, c in chats.items()
+                   if k not in held and now - c.get("last_at", 0) < 900 and (c["requests"] >= 2 or c["prompt_max"] >= 2000)]
+            out.sort(key=lambda x: x["idle_s"])
+            live.update(chats_wait=wait, chats_out=out[:16], kv=kv,
+                        slot_context=int(getattr(self.engine, "batch_ctx", 0) or 0) or None,
+                        chats_total={"chats": len(chats), **{k: sum(c[k] for c in chats.values())
+                                                             for k in ("requests", "rereads", "reread_tokens")}})
+        except Exception as e:                          # the table's extras must never fail /metrics
+            live["chats_error"] = repr(e)[:200]
+
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
@@ -6282,6 +6829,7 @@ class Service:
             with self.status_lock:
                 running = len(self.live_reqs)
             slots = self.engine.slots_view() if hasattr(self.engine, "slots_view") else []
+            self._chats_view(live, slots)               # this fork: the Monitor's table of chats
             # the requests in flight that are not in a slot: the one alone on the solo path, or waiting their turn
             in_slots = sum(1 for x in slots if x["state"] != "idle")
             if PAR_COUNTERS:
@@ -6898,6 +7446,10 @@ class Service:
         rate = collections.deque(maxlen=32) if par else self.rate
         request_id = uuid.uuid4().hex[:12]
         setattr(cancel, "_strata_request_id", request_id)
+        if par:                                         # this fork: /metrics names each slot's chat (slots_view)
+            st["request_id"] = request_id
+            st["label"], st["chat"] = self.chat_label(ids)
+            setattr(cancel, "_strata_status", (st, rate))
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
@@ -7360,6 +7912,8 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
+                            if par:                             # this fork: the Monitor's table of chats
+                                self._chat_done(st, seen, last, n, finish)
                             self.history.append({
                                 "id": request_id,
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
@@ -9018,6 +9572,22 @@ def make_handler(svc: Service):
                         raise ValueError("release: true or false")
                     try:
                         self._json(200, svc.vram_pause(float(t), release))
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/regraph":                    # free the window graphs (captured again on use)
+                    if not self._own_page("the engine's graphs can be freed"):
+                        return
+                    try:
+                        self._json(200, svc.regraph())
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/audit":                      # the expert-cache audit on demand
+                    if not self._own_page("the engine can be audited"):
+                        return
+                    try:
+                        self._json(200, svc.audit())
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return

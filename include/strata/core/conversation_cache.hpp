@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/conversation_chat.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <deque>
 #include <memory>
 #include <functional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -211,6 +213,11 @@ struct SavedConversation {
     // the disk tier's entry holding exactly this image (conversation_disk.hpp: written while the engine was idle), 0 =
     // none.  A run-time mark only, not in the session file: an eviction then drops the RAM copy without a write.
     uint64_t disk_id = 0;
+    // This fork, run-time marks only, not in the session file: how many of live.ids were the prompt of
+    // the request that ended there (0: unknown; the chat a side request is about is live.ids[0, prompt)), and whether
+    // that request's answer called a tool (chat_owes: 1 yes, 0 no, -1 unknown; the eviction order)
+    int64_t prompt = 0;
+    int owes = -1;
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -380,15 +387,122 @@ public:
     // re-rendered the last reply), whose tail is stale: that is still taken.  So is a match that reaches a pinned
     // shared prefix (pin=N): a borrow copies the checkpoints up to the match, and taking it instead keeps one
     // conversation holding the pin, as pin=N expects.
-    bool borrows(const Match& m) const {
+    // This fork: a side request (`side`, side_request_of) borrows at any checkpoint, the deepest one too - a progress
+    // summary about a parked chat leaves that chat parked as it is: its answer, its tool call and its place.
+    bool borrows(const Match& m, bool side = false) const {
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
             if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
             deepest = std::max(deepest, c.ids.size());
         }
-        return (size_t) m.tokens < deepest;
+        return side || (size_t) m.tokens < deepest;
     }
+    /// This fork: `prompt` is a side request (conversation_chat.hpp chat_side_of) about the chat parked in the entry
+    /// `m` matched: that chat's prompt with a few hundred tokens put in before its answer header.  Off without
+    /// set_chat_rules.
+    template<class Token>
+    bool side_request_of(const Match& m, const std::vector<Token>& prompt) const {
+        if (!ranked_ || m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial)
+            return false;
+        const auto& e = entries_[m.index];
+        return e.prompt > 0 && chat_side_of(prompt, e.live.ids, (size_t) e.prompt, turn_, side_);
+    }
+    /// This fork: the chat rules - side requests, and the eviction order by chat_rank - with the model's turn and
+    /// tool-call token ids.  ranked = false keeps the old order (least recently active first), no side requests.
+    void set_chat_rules(int64_t turn, int64_t tool, bool ranked, const ChatSideRules& side = {}) {
+        turn_ = turn;
+        tool_ = tool;
+        ranked_ = ranked && turn >= 0;
+        side_ = side;
+    }
+    bool chat_rules() const { return ranked_; }
+    int64_t turn_token() const { return turn_; }
+    const ChatSideRules& side_rules() const { return side_; }
+    /// the serial the next put() gives its entry
+    uint64_t next_serial() const { return next_serial_; }
+    /// This fork: parking an image with this owes mark needs an eviction, and every entry make_room could evict is
+    /// ranked above it (each place holds a chat that waits for a tool's result, and this one is at rest).  Such an
+    /// image is not parked: it would be the next one to go, and the chat it pushed out certainly comes back.  False
+    /// without the chat rules, with room to spare, or when nothing could be evicted at all (make_room decides).
+    bool outranked(int owes, size_t incoming, size_t held = 0) const {
+        if (!ranked_ || !enabled()) return false;
+        const bool full = entries_.size() >= slots_ || held + incoming > budget_ || bytes_ > budget_ - held - incoming;
+        if (!full) return false;
+        const int r = chat_rank(owes);
+        bool any = false;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            any = true;
+            if (chat_rank(entries_[i].owes) <= r) return false;
+        }
+        return any;
+    }
+    /// This fork: the entries evicted since the last call, for the log ("26912 at rest, 7366 waiting"), and forget them
+    std::string take_victims() {
+        std::string s;
+        for (const auto& [tokens, owes] : victims_)
+            s += (s.empty() ? "" : ", ") + std::to_string(tokens) + (owes > 0 ? " waiting" : owes == 0 ? " at rest" : " unknown");
+        victims_.clear();
+        return s;
+    }
+    /// This fork: the parked chat that live[0, prompt) is a side request about (chat_side_of), 0 when none - checked
+    /// at park time too, for a side request that shared no checkpoint with its chat (read from token 0)
+    template<class Token>
+    uint64_t side_donor_of(const std::vector<Token>& live, size_t prompt, bool cvec) const {
+        if (!ranked_ || prompt == 0 || prompt > live.size()) return 0;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const auto& e = entries_[i];
+            if (e.cvec == cvec && e.prompt > 0 && (size_t) e.prompt <= e.live.ids.size() &&
+                chat_side_of(live.data(), prompt, e.live.ids.data(), (size_t) e.prompt, turn_, side_))
+                return serials_[i];
+        }
+        return 0;
+    }
+    /// This fork: best() inside the entry with this serial only (an empty Match when it is gone or another cvec) - the
+    /// chat a side request is about, when best() named a sibling that shares the same root checkpoint
+    template<class Token>
+    Match best_in(uint64_t serial, const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+                  bool cvec) const {
+        Match m;
+        const size_t i = index_of(serial);
+        if (i == SIZE_MAX || entries_[i].cvec != cvec) return m;
+        auto consider = [&](const ConversationCheckpoint& c, bool live) {
+            const int64_t n = conversation_prefix(c, prompt, images);
+            if (n > m.tokens) m = {i, n, live, serials_[i]};
+        };
+        consider(entries_[i].live, true);
+        for (const auto& c : entries_[i].checkpoints) consider(c, false);
+        return m;
+    }
+    /// This fork: every entry, oldest first, for the log ("20470 waiting, 26748 at rest")
+    std::string describe() const {
+        std::string s;
+        for (const auto& e : entries_)
+            s += (s.empty() ? "" : ", ") + std::to_string(e.live.ids.size()) +
+                 (e.owes > 0 ? " waiting" : e.owes == 0 ? " at rest" : " unknown");
+        return s;
+    }
+    /// This fork: a client replaced a conversation (it compacted it): every parked entry that holds at least
+    /// `min_shared` tokens of its prompt `chain` is that conversation, and at rest now - its last answer's tool call
+    /// will never get a result.  Returns how many entries were marked.
+    template<class Token>
+    size_t mark_replaced(const std::vector<Token>& chain, size_t min_shared) {
+        size_t n = 0;
+        for (auto& e : entries_)
+            if (e.owes != 0 && chat_agree(e.live.ids, chain) >= min_shared) { e.owes = 0; ++n; }
+        return n;
+    }
+    /// This fork: a parked chat's owes mark changes (a chat the client replaced by its compaction is at rest: 0).
+    /// False when the entry is gone.
+    bool set_owes(uint64_t serial, int owes) {
+        const size_t i = index_of(serial);
+        if (i == SIZE_MAX) return false;
+        entries_[i].owes = owes;
+        return true;
+    }
+    /// evictions of a chat that waited for a tool's result (chat_owes 1): the ones the order could not avoid
+    size_t evicted_owing() const { return evicted_owing_; }
     // The entry with this identity: its index (SIZE_MAX: gone), or the entry itself (nullptr: gone; the pointer is
     // valid until the cache changes).
     size_t index_of(uint64_t serial) const {
@@ -563,6 +677,7 @@ public:
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
+        if (image.owes < 0) image.owes = chat_owes(image.live.ids, turn_, tool_);
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
         bytes_ += n;
@@ -579,9 +694,18 @@ private:
     }
     // evict_oldest() without handing the memory back (make_room's loop)
     bool drop_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor; this fork, with
+        // the chat rules: the oldest one of the lowest chat_rank (chats at rest first, chats waiting for a tool last)
+        size_t victim = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            if (victim == SIZE_MAX || chat_rank(entries_[i].owes) < chat_rank(entries_[victim].owes)) victim = i;
+            if (!ranked_) break;
+        }
+        if (victim != SIZE_MAX) {
+            const size_t i = victim;
+            if (entries_[i].owes > 0) ++evicted_owing_;
+            if (victims_.size() < 64) victims_.push_back({entries_[i].live.ids.size(), entries_[i].owes});
             bytes_ -= entries_[i].bytes();
             SavedConversation gone = std::move(entries_[i]);
             erase(i);
@@ -596,7 +720,11 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
-    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
+    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0, evicted_owing_ = 0;
+    int64_t turn_ = -1, tool_ = -1;   // this fork: the chat rules (set_chat_rules), off by default
+    std::vector<std::pair<size_t, int>> victims_;   // this fork: evicted since take_victims (tokens, owes)
+    bool ranked_ = false;
+    ChatSideRules side_;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused

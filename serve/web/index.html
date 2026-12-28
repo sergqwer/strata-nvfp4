@@ -136,6 +136,23 @@
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
       </div>
 
+      <div class="st-card chats-card" id="chats-card" hidden>
+        <div class="req-head"><span class="card-title">Chats</span><span class="muted small" id="chats-sum"></span></div>
+        <div class="table-wrap">
+          <table class="st-table">
+            <thead><tr><th>Slot</th><th>Chat</th><th>Doing now</th>
+              <th class="num" title="Tokens of the conversation the slot holds, and their share of one slot's room">Context</th>
+              <th class="num" title="Where this conversation's K/V lives: all of it in pinned RAM, and the share of its cells that VRAM can keep beside it (the most recently used ones)">K/V memory</th>
+              <th class="num" title="Tokens per second of this chat alone: now, or over its last answer">Speed</th>
+              <th class="num" title="This chat's last prompt: its tokens, and how many came from the cache instead of being read">Last prompt</th>
+              <th class="num" title="How many times this chat's prompt reused less than the chat had already sent (its slot was taken while it waited, or its beginning changed), and the tokens that were read again">Read again</th>
+              <th class="num" title="How long the request has run, or how long the chat has waited for its next turn">Since</th></tr></thead>
+            <tbody id="chats-body"></tbody>
+          </table>
+        </div>
+        <p class="muted small chats-note" id="chats-note"></p>
+      </div>
+
       <div class="metrics" id="metrics">
         <!-- filled by app.js: Speed, GPU load, VRAM, GPU temp, Power, PCIe, CPU, Disk read -->
       </div>

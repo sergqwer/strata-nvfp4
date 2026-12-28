@@ -77,6 +77,25 @@ Requests that really run at the same time (several clients, parallel subagents) 
 park and a restore. `"parallel": 2` with `"--batch-max-context", "65536"` lets two of them decode together, for about
 10% of a single dialog's decode speed.
 
+## Agent clients: a chat keeps its slot
+
+Claude Code with sub-agents sends, for every running chat, side requests with the same history (progress summaries), and its next
+turn the moment the last one ends. From 0.2.15-nvfp4.12:
+
+- **A side request waits for its chat's slot** instead of taking another chat's, in the order the requests came.
+- **A slot keeps two turn checkpoints**, its own and the one before (`STRATA_SLOT_KEEP_BRANCH=0`: one, as before), and one at the start
+  of the last message when at least 2,048 tokens above what was reused (`STRATA_MSG_CKPT_MIN`): the chat goes on after a side
+  request without reading its history again.
+- **A slot keeps a conversation with pictures** (`STRATA_SLOT_IMG_CACHE=0`: not), and a new picture no longer makes the prompt before
+  it be read again, with one chat too. 8 picture chats on 8 slots (Qwen4-35B-A3B, RTX 5090): 84.6% of the follow-up prompts reused
+  instead of 4.2%.
+- **The Monitor tab lists the chats**: which one each slot holds, what it is doing, its context, and how much it had to read
+  again.
+
+What is left: after a compaction the chat comes back with a new prompt and gets the least recently used slot, which may be another
+chat's; and a request that runs alone outside the slots keeps nothing when the next one comes. In a real 48-minute session with
+7 sub-agents 38 of 582 turns still read their conversation again (a 15-minute one before the second checkpoint: 25 of 184).
+
 ## Turning it on
 
 One GPU: add `"parallel": 2` to the model's config (`strata-<model>.json`) and restart, or run setup with

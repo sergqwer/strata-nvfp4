@@ -588,6 +588,16 @@ bool slot_ckpt_move_env() {
     }();
     return on;
 }
+// This fork: STRATA_SLOT_KEEP_BRANCH=0 (read once; on by default): a batch slot keeps one checkpoint - its request's turn
+// checkpoint - as before.  By default it also keeps the chain's deepest checkpoint at or below where that request
+// started reading (the turn boundary before it): see the admission.
+bool slot_keep_branch_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SLOT_KEEP_BRANCH");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
 // bat2: --batch-mtp's serial windows draft every slot's proposal as an asynchronous chain at once (STRATA_BATCH_MTP_CHAIN=0: one
 // draft() after another, as before)
 bool batch_mtp_chain_env() {
@@ -1181,6 +1191,10 @@ struct Options {
     /// --serve: the token that opens a chat turn (<|im_start|>).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = 248045;
+    /// --serve (this fork): the token that opens a tool call (<tool_call>).  A parked chat whose last
+    /// answer holds it waits for the tool's result, so the RAM conversation cache evicts it last
+    /// (conversation_chat.hpp; STRATA_CHAT_RULES=0: oldest first, as before).  -1 = off.
+    int64_t tool_token = 248058;
     /// --serve (#458, opt-in): the role token of a short turn the server puts right before the new assistant turn
     /// (the "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
@@ -1416,6 +1430,8 @@ void usage() {
                  "                       near it, thinner further back) instead of the most recently used: a client that\n"
                  "                       rewrites its history N tokens back reads about N again, not the whole conversation\n"
                  "  --turn-token ID      --serve: the token that opens a chat turn (default 248045, <|im_start|>)\n"
+                 "  --tool-token ID      --serve: the token that opens a tool call (default 248058, <tool_call>); a\n"
+                 "                       parked chat that waits for a tool's result is evicted last (-1 = off)\n"
                  "  --tail-role-token ID --serve: a turn of this role right before the last turn is left out of\n"
                  "                       the conversation checkpoint (a trailing effort turn; default -1 = off)\n"
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
@@ -4157,7 +4173,8 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
-        else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
+        else if (a == "--turn-token" || a == "--tool-token")   // (one test: this chain is at MSVC's C1061 limit)
+            (a == "--turn-token" ? o.turn_token : o.tool_token) = std::atoll(next(a.c_str()));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
@@ -14373,6 +14390,25 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        // This fork (the chat rules, conversation_chat.hpp): how many of `live` were the prompt of the request that
+        // left it (0: unknown), whether that request's answer called a tool (chat_owes; a side request keeps its
+        // chat's), and the parked entry of the chat whose side request `live` is (0: none; then `live` parks as usual).
+        // side_live_size / side_live_back: the state these marks were set for (another `live` - a session file, a
+        // borrowed or copied state - has none of them: unknown, parked as usual).
+        int64_t live_prompt = 0;
+        int live_owes = -1;
+        uint64_t live_side_of = 0;
+        size_t side_live_size = 0;
+        int32_t side_live_back = -1;
+        uint64_t taking_serial = 0;   // the parked entry this request takes whole (0: none)
+        // ... and that entry's image while the outgoing state is parked (it has left the cache by then), so a side
+        // request about it is still known as one (else a summary whose chat's next turn took the chat back was parked)
+        const strata::core::SavedConversation* taking_image = nullptr;
+        // the plain answers (no tool call, >= 256 tokens: a compaction's summary, say) of the last requests with
+        // their prompts, newest last: a later prompt that quotes one and does not go on from its prompt is the
+        // conversation that replaced the one that prompt was (a compacted chat)
+        struct SaidNote { std::vector<int32_t> said, chain; };
+        std::deque<SaidNote> said_notes;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -14431,6 +14467,17 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+        // This fork: the chat rules (conversation_chat.hpp) - a parked chat that waits for a tool's result
+        // is evicted last, chats at rest first; a side request (an agent client's progress summary of a running chat)
+        // borrows from its chat instead of taking it, and takes no place of its own.  STRATA_CHAT_RULES=0: as before.
+        {
+            const char* e = std::getenv("STRATA_CHAT_RULES");
+            const bool on = !(e != nullptr && std::strcmp(e, "0") == 0);
+            conversations.set_chat_rules(o.turn_token, o.tool_token, on);
+            if (o.serve && conversations.enabled())
+                std::fprintf(stderr, "strata serve: conversation cache: chat rules %s (turn token %lld, tool token %lld)\n",
+                             conversations.chat_rules() ? "on" : "off", (long long) o.turn_token, (long long) o.tool_token);
+        }
         // The park pools (park_pool_policy.hpp): memory held idle between parks so a park does not pay the first touch of fresh pages.
         //   * the segment pool: one arena for the K/V buffers of parked conversations (STRATA_PARK_SEGPOOL_MIB=N sets its size, 0 turns it
         //     off; unset: min(2 GiB, a quarter of the cache); Linux only, the OS layer of Windows and macOS is not written yet: inert there);
@@ -14807,6 +14854,8 @@ int main(int argc, char** argv) {
             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
+            int64_t prompt = 0;                           ///< this fork: SavedConversation::prompt of the image (0: unknown)
+            int owes = -1;                                ///< ... and its owes (-1: from its tokens)
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -14881,6 +14930,7 @@ int main(int argc, char** argv) {
             // With a park pool, no pool memory is given back (shrink, eviction) while device work could still be pending: the GPU is
             // idle at a park, so this costs nothing
             if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
+            const size_t owing_before = conversations.evicted_owing();   // this fork: logged when it grows
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
             if (const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec))
@@ -14962,6 +15012,17 @@ int main(int argc, char** argv) {
             // a capped figure would under-evict and overfill the budget.
             // Over the budget (the incoming image still counts while it is restored): the disk tier takes it instead
             // --conversation-disk-shared: every park goes to the shared pool (any replica can take it back), not RAM
+            // this fork (the chat rules): a park that could only evict chats ranked above it (chats that wait for a
+            // tool's result, to keep one at rest) is skipped - it would be the next one to go anyway
+            if (!conv_disk.shared()) {
+                const int in_owes = src.owes >= 0 ? src.owes : strata::core::chat_owes(src.ids, o.turn_token, o.tool_token);
+                if (conversations.outranked(in_owes, estimate, held)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens%s, %s): every place "
+                                         "holds a chat that waits for a tool's result; parked=%zu\n", src.ids.size(),
+                                 src.what.c_str(), in_owes == 0 ? "at rest" : "state unknown", conversations.size());
+                    return true;
+                }
+            }
             const bool to_disk = conv_disk.shared() || !conversations.make_room(estimate, held);
             if (to_disk && !conv_disk.enabled()) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
@@ -15050,12 +15111,22 @@ int main(int argc, char** argv) {
                     return true;
                 }
                 image.rope = rope_dyn.live;   // --rope-scaling dynamic: the factor its K/V holds
+                image.prompt = src.prompt;    // this fork: the chat rules (conversation_chat.hpp)
+                image.owes = src.owes;
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = to_disk ? conv_disk.put(std::move(image)) : conversations.put(std::move(image), held);
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
                              !stored ? "skipped" : to_disk ? "sent to the disk" : "parked", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
+                if (conversations.evicted_owing() != owing_before)
+                    std::fprintf(stderr, "strata serve: conversation cache: evicted %zu chat%s waiting for a tool's result (no "
+                                         "chat at rest was left to evict); evicted_owing=%zu\n",
+                                 conversations.evicted_owing() - owing_before,
+                                 conversations.evicted_owing() - owing_before == 1 ? "" : "s", conversations.evicted_owing());
+                if (const std::string v = conversations.take_victims(); !v.empty() && conversations.chat_rules())
+                    std::fprintf(stderr, "strata serve: conversation cache: evicted (tokens): %s; parked now: %s\n", v.c_str(),
+                                 conversations.describe().c_str());
                 if (segpool != nullptr) {
                     segpool_kick();   // what this park freed or the pool gave back is topped up again in the background
                     if (std::getenv("STRATA_PARK_TRACE"))
@@ -15072,10 +15143,33 @@ int main(int argc, char** argv) {
         };
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
+            // this fork: `live` is a side request about a chat that is still parked (or that this request takes back):
+            // that chat's entry holds everything worth keeping, so the side request takes no place of its own
+            if (live_side_of != 0 && live.size() == side_live_size && live.back() == side_live_back &&
+                (live_side_of == taking_serial || conversations.find(live_side_of) != nullptr)) {
+                std::fprintf(stderr, "strata serve: conversation cache: not parked: a side request (%zu tokens) about a "
+                                     "parked chat; parked=%zu\n", live.size(), conversations.size());
+                return true;
+            }
             const size_t n_st = stages.size();
             ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                            use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
+            const bool marked = live.size() == side_live_size && live.back() == side_live_back;
+            // ... and a state whose prompt is a side request about a parked chat, however it was read
+            const bool side_of_taken =
+                marked && live_prompt > 0 && taking_image != nullptr && taking_image->cvec == cvec_cached &&
+                taking_image->prompt > 0 && (size_t) taking_image->prompt <= taking_image->live.ids.size() &&
+                strata::core::chat_side_of(live.data(), (size_t) live_prompt, taking_image->live.ids.data(),
+                                           (size_t) taking_image->prompt, o.turn_token, conversations.side_rules());
+            if (side_of_taken ||
+                (marked && live_prompt > 0 && conversations.side_donor_of(live, (size_t) live_prompt, cvec_cached) != 0)) {
+                std::fprintf(stderr, "strata serve: conversation cache: not parked: a side request (%zu tokens) about a "
+                                     "parked chat; parked=%zu\n", live.size(), conversations.size());
+                return true;
+            }
+            src.prompt = marked && live_prompt > 0 && (size_t) live_prompt <= live.size() ? live_prompt : 0;
+            src.owes = marked ? live_owes : -1;
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
             return park_source(src, held);
         };
@@ -15963,9 +16057,13 @@ int main(int argc, char** argv) {
         // STRATA_BANG_AUDIT=1 (the "!" replies): nothing until a reply turns into token 0, then once the whole cache
         // against RAM and the pack's experts.bin, and the chunks mapped twice - cheap enough to leave on in the tray
         static const bool bang_audit = [] { const char* v = std::getenv("STRATA_BANG_AUDIT"); return v && v[0] == '1'; }();
-        if ((kvg_check > 0 || bang_audit) && d_res != nullptr && !host_res.empty())
+        // This fork: the audit "collapse" - slots vs RAM, RAM vs experts.bin (it reads the whole file), the table, aliasing.  On
+        // demand (the AUDIT command), and with STRATA_COLLAPSE_AUDIT=1 once by itself when a request's drafts stop being accepted
+        static const bool collapse_audit = [] { const char* v = std::getenv("STRATA_COLLAPSE_AUDIT"); return v != nullptr && v[0] == '1'; }();
+        if (d_res != nullptr && !host_res.empty())
             kvg_audit = [&](const char* why, bool content) {
-                if (kvg_check <= 0 && std::strcmp(why, "tok0") != 0) return;
+                const bool collapse = std::strcmp(why, "collapse") == 0;
+                if (kvg_check <= 0 && std::strcmp(why, "tok0") != 0 && !collapse) return;
                 cudaDeviceSynchronize();
                 const int64_t S = xcache.slots();
                 if (slot_since.empty()) { slot_since.assign((size_t) S, -1); slot_how.assign((size_t) S, 'i'); }
@@ -16053,7 +16151,7 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 };
-                if (content && (kvg_check >= 2 || bang_audit)) {
+                if (content && (kvg_check >= 2 || bang_audit || collapse)) {
                     for (int32_t s = 0; s < (int32_t) S; ++s)
                         if (!check_slot(s)) break;
                     // the same physical chunk mapped twice (the cache and a K/V pool, or two pools)
@@ -16071,6 +16169,34 @@ int main(int argc, char** argv) {
                                          (long long) (hs[k - 1].second & 0xffffffff), (long long) (hs[k].second >> 32),
                                          (long long) (hs[k].second & 0xffffffff));
                     if (alias > 0) std::fprintf(stderr, "strata kvg audit [%s]: %lld aliased chunks\n", why, (long long) alias);
+                    if (collapse) {   // every RAM blob against the pack file (a bad RAM copy refills slots that match it)
+                        const int64_t ne = (int64_t) g.n_expert, nl = ne > 0 ? (int64_t) host_res.size() / ne : 0;
+                        std::ifstream f(o.pack + "/experts.bin", std::ios::binary);
+                        std::vector<uint8_t> fb;
+                        int64_t rbad = 0, rchecked = 0, rnosrc = 0;
+                        const auto r0 = std::chrono::steady_clock::now();
+                        for (int64_t l = 0; l < nl && f; ++l)
+                            for (int64_t e = 0; e < ne && f; ++e) {
+                                const uint8_t* b = srcp->blob_stable(l, e);
+                                if (b == nullptr) { ++rnosrc; continue; }
+                                const size_t nb = (size_t) lay.blob_bytes(l);
+                                fb.resize(nb);
+                                if (!f.seekg((std::streamoff) lay.blob_offset(l, e)) || !f.read((char*) fb.data(), (std::streamsize) nb))
+                                    break;
+                                ++rchecked;
+                                if (std::memcmp(fb.data(), b, nb) == 0) continue;
+                                size_t nd = 0, at = 0;
+                                for (size_t k = 0; k < nb; ++k)
+                                    if (fb[k] != b[k] && nd++ == 0) at = k;
+                                if (rbad++ < 8)
+                                    std::fprintf(stderr, "strata kvg audit [%s]: RAM blob L%lld E%lld: %zu of %zu bytes differ from "
+                                                         "experts.bin, the first at +%zu\n", why, (long long) l, (long long) e, nd, nb, at);
+                            }
+                        std::fprintf(stderr, "strata kvg audit [%s]: RAM vs experts.bin: %lld bad of %lld blobs (%lld without a RAM "
+                                             "blob) in %.1f s%s\n", why, (long long) rbad, (long long) rchecked, (long long) rnosrc,
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count(),
+                                     f ? "" : "; the file read stopped early");
+                    }
                 }
                 ++audit_n;
                 if (oor + in_gap + dup + dmis + cbad > 0 || content || (audit_n & 1023) == 0)
@@ -16085,6 +16211,9 @@ int main(int argc, char** argv) {
         if (bang_audit)
             std::fprintf(stderr, "strata serve: STRATA_BANG_AUDIT=1: %s\n", kvg_audit ? "a reply that turns into token 0 "
                          "audits the expert cache against RAM and experts.bin once" : "no expert cache to audit");
+        if (collapse_audit && kvg_audit)
+            std::fprintf(stderr, "strata serve: STRATA_COLLAPSE_AUDIT: a request whose drafts stop being accepted audits the expert "
+                                 "cache once (VRAM vs RAM vs experts.bin)\n");
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
         std::function<void()> adapt_fence;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
@@ -17592,13 +17721,15 @@ int main(int argc, char** argv) {
             std::vector<void*> b_dst;
             std::vector<const void*> b_src;
             std::vector<size_t> b_n;
+            // STRATA_PF_REFILL_BG_API=0: a cudaMemcpyAsync each here too, as on the prompt path (cudaMemcpyBatchAsync here left a GPU faulting under driver 617.14)
+            static const bool venc_batch_api = [] { const char* v = std::getenv("STRATA_PF_REFILL_BG_API"); return v == nullptr || v[0] != '0'; }();
             for (size_t k = 0; k < bgr.items.size(); ++k) {
                 const auto [i, slot] = bgr.items[k];
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                 if (b == nullptr) { e = "refilling a borrowed slot: no blob"; return false; }
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-                if (xcache.device_slot(slot) != nullptr) {
+                if (venc_batch_api && xcache.device_slot(slot) != nullptr) {
                     b_dst.push_back(xcache.device_slot(slot));
                     b_src.push_back(b);
                     b_n.push_back((size_t) nb);
@@ -19516,6 +19647,27 @@ int main(int argc, char** argv) {
                 return 1;
             }
             admit_slot = -1;
+            if (line.rfind("AUDIT", 0) == 0) {   // this fork (POST /v1/audit): the expert cache's audit on demand, between
+                                                 // requests, after the tier's round in flight has landed (it edits the table)
+                if (batch_on()) std::printf("ERR AUDIT: not while batch slots are decoding\n");
+                else {
+                    if (kvg_audit) kvg_audit("collapse", true);
+                    std::printf("AUDIT %s\n", kvg_audit ? "done" : "none: no expert cache to audit");
+                }
+                std::fflush(stdout);
+                continue;
+            }
+            if (line.rfind("REGRAPH", 0) == 0) {   // this fork (POST /v1/regraph): free the window graphs between requests; each is
+                                                   // captured again on first use (a stale graph's pointers: the test)
+                if (batch_on()) std::printf("ERR REGRAPH: not while batch slots are decoding\n");
+                else {
+                    const int n = ver.drop_window_graphs();
+                    std::fprintf(stderr, "strata serve: REGRAPH: freed %d window graphs; the next windows capture them again\n", n);
+                    std::printf("REGRAPH %d\n", n);
+                }
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
                 char* e1 = nullptr;
@@ -19890,6 +20042,14 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            // This fork, msg=N: token N is the <|im_start|> of the prompt's last message, and a request of the same
+            // chat may add to that message instead of starting a new one (an agent client joins its side question to
+            // the chat's last user message: the two prompts part INSIDE the message, below the turn checkpoint).  The
+            // prompt is read in one more part up to N and checkpointed there (a normal checkpoint, not the opt-in
+            // message boundary's tail kind, which leaves first), and a --batch slot keeps that checkpoint beside its
+            // own (STRATA_SLOT_KEEP_BRANCH).  Absent, not a turn token, or too little above what is reused
+            // (STRATA_MSG_CKPT_MIN) = as before.
+            int64_t req_msg = 0;
             // hold=N:ID (the server's thinking budget, GEN only): end the request after N emitted tokens unless token ID
             // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
             // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
@@ -19924,6 +20084,7 @@ int main(int argc, char** argv) {
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "msg") req_msg = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "hold") {
                         char* he = nullptr;
                         const long long hn = std::strtoll(tok.c_str() + eq + 1, &he, 10);
@@ -20444,6 +20605,27 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
+            taking_serial = 0;
+            // this fork (the chat rules): this prompt quotes the summary a request about a parked chat ended with - a
+            // compaction, and this is the conversation that replaced that chat: it is at rest now, whatever its last
+            // answer called (it would never come back for that tool's result)
+            if (admit_slot < 0 && conversations.chat_rules())
+                for (auto it = said_notes.begin(); it != said_notes.end();) {
+                    static const bool trace = std::getenv("STRATA_CHAT_TRACE") != nullptr;
+                    // a prompt that goes on from that request's prompt is the same conversation (nothing replaced), and
+                    // the quote is looked for past what the two share (the answer may quote that conversation's history)
+                    const size_t agree = strata::core::chat_agree(ids, it->chain);
+                    const bool replaced = agree * 2 < it->chain.size() && strata::core::chat_quotes(ids, it->said, 24, agree);
+                    if (trace)
+                        std::fprintf(stderr, "strata chattrace: note said %zu chain %zu vs prompt %zu: agree %zu, replaced %d\n",
+                                     it->said.size(), it->chain.size(), ids.size(), agree, (int) replaced);
+                    if (!replaced) { ++it; continue; }
+                    const size_t n = conversations.mark_replaced(it->chain, it->chain.size() * 9 / 10);
+                    std::fprintf(stderr, "strata serve: conversation cache: this prompt quotes the answer a %zu-token prompt got "
+                                         "(a compaction): %zu parked cop%s of that conversation marked at rest\n",
+                                 it->chain.size(), n, n == 1 ? "y" : "ies");
+                    it = said_notes.erase(it);
+                }
             auto parked = conversations.best(ids, req_imgs, want_cvec);
             std::optional<strata::core::SavedConversation> incoming;
             // the disk tier holds a longer prefix than the session, a --batch slot or the RAM cache: restore that one
@@ -20493,10 +20675,43 @@ int main(int argc, char** argv) {
             // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
             // (a layer split restores whole stage images only, so it never borrows; a batch slot that holds a longer
             // start of this prompt wins as before)
+            // this fork: a side request about a parked chat (its progress summary) borrows even at the chat's deepest
+            // checkpoint, so the chat stays parked as it is - its reply, its tool call, its place (conversation_chat.hpp)
+            // ... whichever entry best() named: sibling chats share their system prompt's root checkpoint, and on that
+            // tie best() names the most recently parked one, not the chat this prompt is about
+            const uint64_t side_d = admit_slot < 0 && conversations.chat_rules() && !incoming
+                                        ? conversations.side_donor_of(ids, ids.size(), want_cvec) : 0;
+            if (side_d != 0 && parked.serial != side_d) {
+                const auto m = conversations.best_in(side_d, ids, req_imgs, want_cvec);
+                if (m.tokens > 0 && m.tokens == parked.tokens && !m.live) parked = m;
+            }
+            const bool side_parked = admit_slot < 0 && !incoming && stages.empty() &&
+                                     parked.tokens > std::max(resume, slot_tokens) &&
+                                     conversations.side_request_of(parked, ids);
             bool borrow = !incoming && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
-                          conversations.borrows(parked);
-            if (!incoming && parked.tokens > std::max(resume, slot_tokens) && !borrow)
+                          conversations.borrows(parked, side_parked);
+            if (!incoming && parked.tokens > std::max(resume, slot_tokens) && !borrow) {
+                taking_serial = parked.serial;
                 incoming.emplace(conversations.take(parked.index));
+            }
+            // ... and a side request about the chat the session holds itself: the park below keeps that chat whole
+            // (it resumes from a checkpoint, not from the live end), and the side request is not parked beside it
+            const bool side_own = admit_slot < 0 && conversations.chat_rules() && !incoming && !borrow && slot_source < 0 &&
+                                  live_ok && live_side_of == 0 && live_prompt > 0 && (size_t) live_prompt <= live.size() &&
+                                  live.size() == side_live_size && live.back() == side_live_back &&
+                                  strata::core::chat_side_of(ids, live, (size_t) live_prompt, o.turn_token,
+                                                             conversations.side_rules());
+            const uint64_t own_serial = conversations.next_serial();
+            // ... and one more side request about the chat whose side request the session holds already (the next
+            // summary while that chat still waits, read from the session's own checkpoint): that chat is still parked
+            uint64_t side_again = 0;
+            if (admit_slot < 0 && conversations.chat_rules() && !incoming && !borrow && slot_source < 0 && live_ok &&
+                live_side_of != 0 && live.size() == side_live_size && !live.empty() && live.back() == side_live_back)
+                if (const strata::core::SavedConversation* y = conversations.find(live_side_of);
+                    y != nullptr && y->prompt > 0 && (size_t) y->prompt <= y->live.ids.size() &&
+                    strata::core::chat_side_of(ids, y->live.ids, (size_t) y->prompt, o.turn_token, conversations.side_rules()))
+                    side_again = live_side_of;
+            const int own_owes = live.size() == side_live_size && !live.empty() && live.back() == side_live_back ? live_owes : -1;
             if (incoming || borrow) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
@@ -20659,6 +20874,7 @@ int main(int argc, char** argv) {
                     return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                 };
             }
+            taking_image = incoming ? &*incoming : nullptr;   // this fork: see park_current_body (reset below)
             if (borrow && !pin_sibling && park_worth) {
                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
                 const bool parked_ok = park_current(0);
@@ -20674,8 +20890,11 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: conversation cache: no room beside the parked conversation "
                                          "this request starts with; taking it instead of borrowing\n");
                     borrow = false;
-                    if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
+                    if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX) {
+                        taking_serial = parked.serial;
                         incoming.emplace(conversations.take(at));
+                        taking_image = &*incoming;
+                    }
                     if (!park_current(incoming ? incoming->bytes() : 0)) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
@@ -20686,6 +20905,18 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            // this fork: the parked chat this request is a side request about (0: none)
+            taking_image = nullptr;   // (`incoming` is restored and dropped below)
+            uint64_t side_donor = side_parked && borrow ? parked.serial : 0;
+            // a side request whose chat is still parked but that shared no checkpoint with it (read from 0, or
+            // borrowed a sibling's longer root): its state takes no place either
+            if (side_donor == 0 && side_d != 0 && conversations.find(side_d) != nullptr) side_donor = side_d;
+            if (side_own && conversations.find(own_serial) != nullptr) side_donor = own_serial;
+            if (side_again != 0 && conversations.find(side_again) != nullptr) side_donor = side_again;
+            if (side_donor != 0)
+                std::fprintf(stderr, "strata serve: conversation cache: a side request about a parked chat (%s); it stays "
+                                     "parked as it is\n", side_own ? "the one this session held" :
+                                                           side_again ? "its summary again" : "borrowed from");
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
                 const auto t0 = Clock::now();
@@ -20878,6 +21109,11 @@ int main(int argc, char** argv) {
                     if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
                 }
                 cvec_cached = incoming->cvec;
+                live_prompt = incoming->prompt;   // this fork: the chat rules
+                live_owes = incoming->owes;
+                live_side_of = 0;
+                side_live_size = live.size();
+                side_live_back = live.empty() ? -1 : live.back();
                 sess_f = incoming->rope;
                 resume = parked.tokens;
                 from_live = parked.live;
@@ -22583,8 +22819,21 @@ int main(int argc, char** argv) {
                 return e != nullptr && std::atoi(e) != 0;
             }();
             // Only add a snapshot; the existing token and image checks still decide reuse.
-            const int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
+            int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
                 ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token) : -1;
+            // This fork, msg=N (see req_msg): the server names the boundary.  msg_keep: where a slot keeps a
+            // checkpoint of it (also one that was reused, not read past, by this request); -1: none
+            const int64_t msg_keep = req_msg > 0 && req_ckpt && !multi_gpu && o.prompt_cache > 0 && o.turn_token >= 0 &&
+                                     turn_at > 0 && req_msg < turn_at && ids[(size_t) req_msg] == o.turn_token
+                                         ? req_msg : -1;
+            // Only where it saves a request that adds to the message at least STRATA_MSG_CKPT_MIN tokens (2048) of reading
+            // - a conversation read cold, a long turn.  One more part costs ~0.1 s of every such turn (measured: a
+            // 1500-token turn 218 -> 320 ms), and a slot keeps the checkpoint this request resumed from anyway.
+            static const int64_t msg_min = [] {
+                const char* e = std::getenv("STRATA_MSG_CKPT_MIN");
+                return e != nullptr ? std::max<int64_t>(0, (int64_t) std::atoll(e)) : (int64_t) 2048;
+            }();
+            if (msg_keep > read_from && msg_keep - read_from >= msg_min) message_at = msg_keep;
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
             int64_t pin_at = -1;
@@ -22697,7 +22946,8 @@ int main(int argc, char** argv) {
                 }
                 at = to;
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at &&
+                                                to != msg_keep)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
@@ -24394,12 +24644,40 @@ int main(int argc, char** argv) {
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
+                // this fork (the chat rules): which chat `live` is now
+                if (side_donor != 0) {          // a side request: its chat stays parked, this state takes no place
+                    live_prompt = (int64_t) ids.size();
+                    live_owes = 0;
+                } else if (side_own) {          // the chat was not parked: the side request wrote over its reply
+                    live_prompt = 0;
+                    live_owes = own_owes;
+                } else {
+                    live_prompt = (int64_t) ids.size();
+                    live_owes = strata::core::chat_owes(live, o.turn_token, o.tool_token);
+                }
+                live_side_of = side_donor;
+                side_live_size = live.size();
+                side_live_back = live.empty() ? -1 : live.back();
+                if (admit_slot < 0 && conversations.chat_rules() && live.size() >= ids.size() + 256 &&
+                    strata::core::chat_owes(live, o.turn_token, o.tool_token) == 0) {
+                    const size_t from = std::max(ids.size(), live.size() - std::min<size_t>(live.size(), 4096));
+                    SaidNote note;
+                    note.said.assign(live.begin() + (std::ptrdiff_t) from, live.end());
+                    note.chain.assign(ids.begin(), ids.end());
+                    said_notes.push_back(std::move(note));
+                    if (said_notes.size() > 8) said_notes.pop_front();
+                }
             } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
                 // Without this a cancelled request that had restored a parked conversation dropped it.
                 live.assign(cur.begin(), cur.begin() + pp_reached);
+                live_prompt = 0;   // this fork: a prompt read part of the way
+                live_owes = -1;
+                live_side_of = side_donor;
+                side_live_size = live.size();
+                side_live_back = live.empty() ? -1 : live.back();
                 live_imgs = imgs_below(req_imgs, pp_reached);
                 live_ok = true;
                 std::fprintf(stderr, "strata serve: cancelled request keeps its conversation: %lld tokens live\n",
@@ -24653,6 +24931,38 @@ int main(int argc, char** argv) {
                                 best = &c;
                                 best_lent = true;
                             }
+                    // This fork: the slot also keeps the chain's deepest checkpoint at or below where this request started
+                    // reading - the turn boundary BEFORE its own.  An agent client sends side requests of a chat (the same
+                    // history with another last message: a progress summary); admitted to the chat's slot, one replaced the
+                    // slot's only checkpoint with its own, and the chat's next turn - which branches at the old boundary -
+                    // found nothing to continue from and read the whole conversation again.  The slot was just given the
+                    // cells below every checkpoint of this chain, so it continues from this one as from the first.
+                    // (Copied before `best` moves: a move erases from `checks`.)  STRATA_SLOT_KEEP_BRANCH=0: as before.
+                    const int64_t best_len = best != nullptr ? (int64_t) best->ids.size() : -1;
+                    int64_t second_len = -1;   // the length of the earlier checkpoint the slot keeps (-1: none)
+                    if (slot_keep_branch_env() && slot_ck_ok && best != nullptr && !best_lent) {
+                        const ConvCheckpoint* second = nullptr;
+                        for (const ConvCheckpoint& c : checks)
+                            if (c.ids.size() < best->ids.size() && (int64_t) c.ids.size() <= read_from &&
+                                (second == nullptr || c.ids.size() > second->ids.size()) &&
+                                std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+                                second = &c;
+                        if (second != nullptr) {
+                            try {
+                                if (ckpt_pool.on()) {
+                                    ConvCheckpoint c = ckpt_pool.take();
+                                    c = *second;
+                                    sl.checks.push_back(std::move(c));
+                                } else {
+                                    sl.checks.push_back(*second);
+                                }
+                                second_len = (int64_t) second->ids.size();
+                            } catch (const std::bad_alloc&) {   // an optimization: the slot keeps its own checkpoint only
+                                std::fprintf(stderr, "strata batch: slot %d: the earlier turn checkpoint was not kept (out of "
+                                                     "memory)\n", admit_slot);
+                            }
+                        }
+                    }
                     // STRATA_SLOT_CKPT_MOVE: this request's own turn checkpoint (or the one it moved out of this slot)
                     // moves into the slot; a pinned prefix, a root and any other the chain shares are copied as before
                     const bool move_best = slot_ckpt_move_env() && best != nullptr && !best_lent && slot_ck_ok &&
@@ -24671,9 +24981,37 @@ int main(int argc, char** argv) {
                             sl.checks.push_back(*best);
                         }
                     }
+                    // This fork, msg=N: the checkpoint at the start of this prompt's last message stays with the slot as
+                    // well.  A request that adds to that message parts from this one above it and below the turn
+                    // checkpoint: with the turn checkpoint alone it read the conversation from its root, and so did
+                    // the chat's next turn after it.  (Looked up here: the move above erases from `checks`.)
+                    bool msg_kept = false;
+                    if (slot_keep_branch_env() && slot_ck_ok && msg_keep > 0 && msg_keep != best_len && msg_keep != second_len)
+                        for (const ConvCheckpoint& c : checks) {
+                            if ((int64_t) c.ids.size() != msg_keep || c.ids.size() >= live.size() ||
+                                !std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+                                continue;
+                            try {
+                                if (ckpt_pool.on()) {
+                                    ConvCheckpoint k = ckpt_pool.take();
+                                    k = c;
+                                    sl.checks.push_back(std::move(k));
+                                } else {
+                                    sl.checks.push_back(c);
+                                }
+                                msg_kept = true;
+                            } catch (const std::bad_alloc&) {   // an optimization, as the earlier checkpoint above
+                                std::fprintf(stderr, "strata batch: slot %d: the checkpoint at the start of its last message "
+                                                     "was not kept (out of memory)\n", admit_slot);
+                            }
+                            break;
+                        }
                     const auto tc4 = Clock::now();
-                    std::fprintf(stderr, "strata batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
-                                 (long long) live.size(), std::chrono::duration<double, std::milli>(tc4 - tc0).count());
+                    std::fprintf(stderr, "strata batch: slot %d takes %lld tokens (copied in %.1f ms)%s%s\n", admit_slot,
+                                 (long long) live.size(), std::chrono::duration<double, std::milli>(tc4 - tc0).count(),
+                                 second_len >= 0 ? "; it keeps the turn checkpoint before its own" : "",
+                                 msg_kept ? (second_len >= 0 ? " and the start of its last message"
+                                                             : "; it keeps the start of its last message") : "");
                     pc.admission((long long) live.size(), prompt_ms);
                     if (trace) {   // STRATA_TRACE: the admission's phases (ms), from the drain before BGEN to this copy
                         auto span = [](Clock::time_point a, Clock::time_point b) {
@@ -24714,6 +25052,35 @@ int main(int argc, char** argv) {
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "", reused_from);
+            // This fork: the drafts stopped being accepted (under 1 in 10 of at least 32): the engine's state may be corrupt.  Once a
+            // run its window graphs are freed (captured again in milliseconds), after an audit with STRATA_COLLAPSE_AUDIT=1.  Of
+            // 4748 requests in real logs exactly the 4 with a broken engine (0/88, 1/50, 27/570, 0/189) pass this test; a
+            // healthy engine backs off drafting when its drafts fail (temperature 20: 16 drafts for 400 tokens)
+            // the requests after the REGRAPH below, with the same counts: right again = a stale window graph
+            static int after_regraph = 0;
+            if (after_regraph > 0) {
+                --after_regraph;
+                std::fprintf(stderr, "strata kvg audit: after the collapse REGRAPH: drafts accepted %lld of %lld (%s)\n",
+                             (long long) draft_accepted, (long long) draft_offered,
+                             draft_offered < 32 ? "too few to judge"
+                             : draft_accepted * 10 < draft_offered ? "still collapsed: not the window graphs"
+                                                                   : "recovered: a stale window graph was the cause");
+            }
+            if (draft_offered >= 32 && draft_accepted * 10 < draft_offered) {
+                static bool collapse_done = false;
+                if (!collapse_done) {
+                    collapse_done = true;
+                    std::fprintf(stderr, "strata serve: drafts accepted %lld of %lld: the engine's state may be corrupt%s\n",
+                                 (long long) draft_accepted, (long long) draft_offered,
+                                 collapse_audit ? " - auditing the expert cache once" : " (STRATA_COLLAPSE_AUDIT=1 audits the expert cache)");
+                    if (collapse_audit && kvg_audit) kvg_audit("collapse", true);
+                    // then the window graphs: freed here, captured again by the next windows from the buffers as they
+                    // are now; the next requests' lines (above) say whether that cured it
+                    const int n = ver.drop_window_graphs();
+                    std::fprintf(stderr, "strata kvg audit: REGRAPH after the collapse: freed %d window graphs\n", n);
+                    after_regraph = 4;
+                }
+            }
             if (ck_from_pool + ck_fresh > 0)
                 std::fprintf(stderr, "strata serve: checkpoint pool: this request took %zu checkpoint%s ready from the pool and allocated %zu fresh\n",
                              ck_from_pool, ck_from_pool == 1 ? "" : "s", ck_fresh);

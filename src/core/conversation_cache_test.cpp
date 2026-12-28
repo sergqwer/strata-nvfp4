@@ -812,5 +812,195 @@ int main() {
             check(refused > 0 && evicted_any > 0 && pool.shrinks > 0, "the workload refused, evicted and trimmed the pool at least once");
         }
     }
+    {
+        // This fork: the chat rules (conversation_chat.hpp).  Tokens: T opens a turn, X opens a tool
+        // call, E ends a turn; S, U, A are the role words.
+        const int32_t T = 900, X = 901, E = 902, NL = 10, S = 13, U = 11, A = 12;
+        using V = std::vector<int32_t>;
+        auto cat = [](std::initializer_list<V> parts) { V v; for (const auto& p : parts) v.insert(v.end(), p.begin(), p.end()); return v; };
+        auto range = [](int32_t a, int32_t b) { V v; for (int32_t i = a; i < b; ++i) v.push_back(i); return v; };
+        const V head = cat({{T, S, NL}, range(1, 40), {E, NL}});
+        const V turns = cat({{T, U, NL}, range(100, 160), {E, NL}});
+        const V own = cat({head, turns, {T, A, NL}});
+        const size_t t = own.size() - 3;   // the last turn token: the answer header
+        check(chat_turn_before(own.data(), own.size(), T) == (int64_t) t, "the answer header is the last turn token");
+        // chat_owes
+        check(chat_owes(cat({own, {70, 71}}), T, X) == 0, "an answer without a tool call: at rest");
+        check(chat_owes(cat({own, {70, X, 71}}), T, X) == 1, "an answer with a tool call: it waits for the result");
+        check(chat_owes(cat({{X}, own, {70}}), T, X) == 0, "a tool call before the last turn is not the answer's");
+        check(chat_owes(V{1, 2, X}, T, X) == -1 && chat_owes(cat({own, {X}}), T, -1) == -1, "no turn token / no ids: unknown");
+        // chat_side_of: a turn of its own before the header (a summary after a tool result)
+        const V q = range(500, 540);
+        const V side1 = cat({V(own.begin(), own.begin() + (std::ptrdiff_t) t), {T, U, NL}, q, {E, NL, T, A, NL}});
+        check(chat_side_of(side1, own, own.size(), T), "a question as a turn of its own is a side request");
+        check(!chat_side_of(own, side1, side1.size(), T), "the chat's prompt is no side request of its side request");
+        // joined to the chat's last message (after a text)
+        const size_t j = own.size() - 5;   // the E that ends the last user message
+        const V side2 = cat({V(own.begin(), own.begin() + (std::ptrdiff_t) j), q, V(own.begin() + (std::ptrdiff_t) j, own.end())});
+        check(chat_side_of(side2, own, own.size(), T), "a question joined to the last message is a side request");
+        // after a compaction: joined to the summary's message, the reminder turns after it
+        const V summary = cat({{T, U, NL}, range(2000, 2300), {E, NL}});
+        const V reminders = cat({{T, U, NL}, range(3000, 3020), {E, NL}, {T, U, NL}, range(3100, 3110), {E, NL}});
+        const V compacted = cat({head, summary, reminders, {T, A, NL}});
+        const size_t k = head.size() + summary.size() - 2;
+        const V side3 = cat({V(compacted.begin(), compacted.begin() + (std::ptrdiff_t) k), q,
+                             V(compacted.begin() + (std::ptrdiff_t) k, compacted.end())});
+        check(chat_side_of(side3, compacted, compacted.size(), T), "a question joined to an earlier message, turns after it");
+        // not side requests
+        check(!chat_side_of(cat({own, {60, 61, E, NL, T, U, NL, 5, E, NL, T, A, NL}}), own, own.size(), T),
+              "the chat's own next turn goes on past the header");
+        const V strange = cat({head, {501, 502, 503, E, NL, T, U, NL}, range(800, 890), {E, NL, T, A, NL}});
+        check(!chat_side_of(strange, own, own.size(), T), "text put in with other turns after it is another chat");
+        check(!chat_side_of(cat({head, range(10000, 10000 + 513), turns, {T, A, NL}}), own, own.size(), T),
+              "more than side_max tokens put in");
+        V fork = own; fork[50] = 7777;
+        check(!chat_side_of(fork, own, own.size(), T), "a fork replaces text, it adds none");
+        check(!chat_side_of(side1, own, 0, T) && !chat_side_of(side1, own, own.size(), -1), "unknown prompt / no turn token");
+
+        auto chat = [&](const V& prompt, std::initializer_list<int32_t> reply) {
+            SavedConversation s = image({});
+            s.live.ids = cat({prompt, V(reply)});
+            s.prompt = (int64_t) prompt.size();
+            return s;
+        };
+        auto other = [&](int32_t seed) { return cat({head, {T, U, NL}, range(seed, seed + 30), {E, NL, T, A, NL}}); };
+        // the eviction order: chats at rest first, then unknown, chats waiting for a tool last; oldest within each
+        for (const bool on : {true, false}) {
+            ConversationCache cache(1 << 20, 3);
+            cache.set_chat_rules(T, X, on);
+            const V la = cat({other(10000), {70, X, 71}}), lb = cat({other(11000), {70, 71}}), lc = {5, 6, 7};
+            auto has = [&](const V& live) { return cache.best(cat({live, {1}}), {}, true).tokens == (int64_t) live.size(); };
+            check(cache.put(chat(other(10000), {70, X, 71})), "park A (waits for a tool)");
+            check(cache.put(chat(other(11000), {70, 71})), "park B (at rest)");
+            SavedConversation c = image({});   // no turn token: unknown
+            c.live.ids = lc;
+            check(cache.put(std::move(c)), "park C (unknown)");
+            check(has(la) && has(lb) && has(lc), "three parked");
+            check(cache.put(chat(other(12000), {70, X, 72})), "park D (waits)");
+            if (on) {
+                check(!has(lb) && has(la) && has(lc), "chat rules: the chat at rest went first, not the older one that waits");
+                check(cache.put(chat(other(13000), {70, X, 73})), "park E (waits)");
+                check(has(la) && !has(lc) && cache.size() == 3, "chat rules: then the unknown one");
+                check(cache.evicted_owing() == 0, "no chat that waits was evicted yet");
+                check(cache.put(chat(other(14000), {70, X, 74})), "park F (waits)");
+                check(!has(la) && cache.evicted_owing() == 1, "with only waiting chats left, the oldest of them goes");
+            } else {
+                check(!has(la) && has(lb) && has(lc), "chat rules off: oldest first, as before");
+            }
+        }
+        // an owes mark carried by the image (the session's chat) is kept
+        {
+            ConversationCache cache(1 << 20, 2);
+            cache.set_chat_rules(T, X, true);
+            SavedConversation s = chat(side1, {70, 71});
+            s.owes = 1;
+            check(cache.put(std::move(s)) && cache.at(0).owes == 1, "put keeps an owes mark the image carries");
+        }
+        // a side request borrows from its chat even at the chat's deepest checkpoint; the chat stays parked
+        for (const bool on : {true, false}) {
+            ConversationCache cache(1 << 20, 4);
+            cache.set_chat_rules(T, X, on);
+            SavedConversation y = chat(own, {70, X, 71});
+            ConversationCheckpoint root, turn;
+            root.ids = head;
+            turn.ids = V(own.begin(), own.begin() + (std::ptrdiff_t) t);
+            y.checkpoints = {root, turn};
+            check(cache.put(std::move(y)), "park the chat");
+            const auto m = cache.best(side1, {}, true);
+            check(m.tokens == (int64_t) t && !m.live && !cache.borrows(m), "the side request matches the chat's deepest checkpoint");
+            check(cache.side_request_of(m, side1) == on, "... and is its side request (with the chat rules)");
+            check(cache.borrows(m, cache.side_request_of(m, side1)) == on, "... so it borrows, and the chat stays");
+            const auto m2 = cache.best(side2, {}, true);
+            check(m2.tokens == (int64_t) head.size() && cache.side_request_of(m2, side2) == on && cache.borrows(m2),
+                  "a question joined to the last message borrows at the root as before");
+            const auto nxt = cache.best(cat({own, {70, X, 71, 72, E, NL, T, U, NL, 5, E, NL, T, A, NL}}), {}, true);
+            check(nxt.live && !cache.side_request_of(nxt, side1) && !cache.borrows(nxt, false), "the chat's next turn takes it");
+            const auto sib = cache.best(other(15000), {}, true);
+            check(!cache.side_request_of(sib, other(15000)), "a sibling on the root is no side request");
+            const V side1_live = cat({side1, {70, 71}});
+            check((cache.side_donor_of(side1_live, side1.size(), true) != 0) == on &&
+                  cache.side_donor_of(side1_live, side1.size(), false) == 0 && cache.side_donor_of(side1_live, 0, true) == 0,
+                  "a parked side request's prompt finds its chat at park time (same cvec, known prompt)");
+            const V nl = cat({other(15000), {70}});
+            check(cache.side_donor_of(nl, other(15000).size(), true) == 0, "another chat has no donor");
+        }
+        // Sibling chats share the root checkpoint; on that tie best() names the most recently parked one,
+        // and the side request must still find ITS chat (best_in) - else it parks as a chat of its own
+        {
+            ConversationCache cache(1 << 20, 4);
+            cache.set_chat_rules(T, X, true);
+            ConversationCheckpoint root;
+            root.ids = head;
+            ConversationCheckpoint y_turn, z_turn;   // (with the root only, Z's park would drop Y as superseded, #342)
+            y_turn.ids = V(own.begin(), own.begin() + (std::ptrdiff_t) t);
+            SavedConversation y = chat(own, {70, X, 71});
+            y.checkpoints = {root, y_turn};
+            check(cache.put(std::move(y)), "park the chat");
+            const uint64_t y_serial = cache.serial_at(0);
+            const V z_prompt = other(16000);
+            z_turn.ids = V(z_prompt.begin(), z_prompt.end() - 3);
+            SavedConversation z = chat(z_prompt, {70, X, 71});
+            z.checkpoints = {root, z_turn};
+            check(cache.put(std::move(z)), "park a sibling after it");
+            const auto m = cache.best(side2, {}, true);
+            check(m.tokens == (int64_t) head.size() && m.serial != y_serial && !cache.side_request_of(m, side2),
+                  "on the root tie best() names the sibling, which this is no side request of");
+            check(cache.side_donor_of(side2, side2.size(), true) == y_serial, "side_donor_of finds the chat itself");
+            const auto my = cache.best_in(y_serial, side2, {}, true);
+            check(my.tokens == m.tokens && !my.live && my.serial == y_serial && cache.side_request_of(my, side2) &&
+                  cache.borrows(my, true), "best_in gives the same match in the chat, so the side request borrows from it");
+            check(cache.best_in(y_serial, side2, {}, false).tokens == 0 && cache.best_in(12345, side2, {}, true).tokens == 0,
+                  "best_in: another cvec or a gone entry matches nothing");
+        }
+    }
+    {
+        // This fork: a compaction's summary quoted by the conversation that replaced its chat
+        std::vector<int32_t> said, prompt;
+        for (int32_t i = 0; i < 300; ++i) said.push_back(5000 + (i * 7919) % 1000);
+        for (int32_t i = 0; i < 100; ++i) prompt.push_back(i);
+        prompt.insert(prompt.end(), said.begin() + 40, said.begin() + 64);   // 24 tokens in a row
+        prompt.push_back(1);
+        check(chat_quotes(prompt, said), "a prompt quoting 24 tokens of an answer quotes it");
+        prompt.erase(prompt.end() - 2);   // now 23 in a row
+        check(!chat_quotes(prompt, said), "23 tokens in a row are no quote");
+        check(!chat_quotes(std::vector<int64_t>{}, said) && !chat_quotes(prompt, std::vector<int32_t>{1, 2}), "too short");
+        prompt.insert(prompt.end() - 1, said[63]);   // 24 in a row again, at 100..123
+        check(chat_quotes(prompt, said, 24, 100) && !chat_quotes(prompt, said, 24, 101), "only prompt[from, end) is searched");
+        ConversationCache cache(1 << 20, 2);
+        check(cache.put(image({1, 2, 3})), "park one");
+        const uint64_t s = cache.serial_at(0);
+        check(cache.set_owes(s, 0) && cache.at(0).owes == 0 && !cache.set_owes(s + 99, 0), "set_owes marks a parked chat");
+    }
+    {
+        // This fork: a chat at rest is not parked when every place holds a chat that waits for a tool's result
+        const int32_t T = 900, X = 901;
+        ConversationCache cache(1 << 20, 2);
+        cache.set_chat_rules(T, X, true);
+        SavedConversation w1 = image({T, 1, X}), w2 = image({T, 2, X});
+        check(cache.put(std::move(w1)) && !cache.outranked(0, 64) && cache.put(std::move(w2)), "two waiting chats park");
+        check(cache.at(0).owes == 1 && cache.at(1).owes == 1, "both wait for a tool");
+        check(cache.outranked(0, 64) && cache.outranked(-1, 64), "a chat at rest / unknown would only evict waiting ones");
+        check(!cache.outranked(1, 64), "a waiting chat evicts the oldest waiting one");
+        cache.set_chat_rules(T, X, false);
+        check(!cache.outranked(0, 64), "chat rules off: never refused");
+        cache.set_chat_rules(T, X, true);
+        check(cache.set_owes(cache.serial_at(1), 0) && !cache.outranked(0, 64), "a resident at rest can go instead");
+    }
+    {
+        // This fork: a compacted conversation's parked copies are at rest once the client replaced it
+        const int32_t T = 900, X = 901;
+        ConversationCache cache(1 << 20, 4);
+        cache.set_chat_rules(T, X, true);
+        std::vector<int32_t> chain;
+        for (int32_t i = 0; i < 100; ++i) chain.push_back(1000 + i);
+        SavedConversation a = image({}), b = image({}), c = image({});
+        a.live.ids = chain; a.live.ids.insert(a.live.ids.end(), {T, X, 5});          // the chat, waiting
+        b.live.ids.assign(chain.begin(), chain.begin() + 95); b.live.ids.insert(b.live.ids.end(), {T, X});   // a copy, 95%
+        c.live.ids.assign(chain.begin(), chain.begin() + 20); c.live.ids.insert(c.live.ids.end(), {T, X});   // a sibling
+        check(cache.put(std::move(a)) && cache.put(std::move(b)) && cache.put(std::move(c)), "park three waiting");
+        check(chat_agree(chain, cache.at(1).live.ids) == 95, "chat_agree counts the shared start");
+        check(cache.mark_replaced(chain, 90) == 2, "the chat and its copy are marked");
+        check(cache.at(0).owes == 0 && cache.at(1).owes == 0 && cache.at(2).owes == 1, "the sibling still waits");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

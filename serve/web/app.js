@@ -466,6 +466,71 @@ function renderTotals(t) {
   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
          `${fmt(t.output_tokens)} written${oSpeed}`;
 }
+// this fork: one row per batch slot - whose chat it holds, what that chat is doing now, its context and where its K/V
+// lives, its own speed, what its last prompt reused and what the chat has read again so far - then the requests that
+// run outside the slots and the chats that hold no slot (their next turn reads them again)
+function renderChats(live) {
+  const card = $("chats-card"), slots = live.slots || [];
+  card.hidden = !slots.length;
+  if (!slots.length) return;
+  const room = live.slot_context, kv = live.kv, seen = {};
+  const wait = live.chats_wait || [], out = live.chats_out || [];
+  for (const s of slots) if (s.chat) seen[s.chat] = (seen[s.chat] || 0) + 1;
+  const ago = (sec) => (sec == null ? "–" : sec < 90 ? `${fmt(sec)} s` : sec < 5400 ? `${fmt(sec / 60)} min` : `${fmt(sec / 3600, 1)} h`);
+  const mb = (m) => (m >= 1024 ? `${fmt(m / 1024, 2)} GB` : `${fmt(m)} MB`);
+  const chatCell = (s, none) => {
+    const twice = s.chat && seen[s.chat] > 1;
+    const id = s.chat ? ` <span class="st-badge${twice ? " st-badge--queued" : ""}" title="${twice
+      ? "this chat is in more than one slot: a side request of it ran beside its own turn" : "the chat's id (from its first message)"}">${esc(s.chat)}</span>` : "";
+    return `<td><div class="chat-name" title="${esc(s.label || "")}">${s.label ? esc(s.label) : `<span class="muted">${none}</span>`}</div>${id}</td>`;
+  };
+  const ctxCell = (ctx) => `<td class="num">${ctx ? fmt(ctx) : "–"}${ctx && room ? ` <span class="muted">${fmt((100 * ctx) / room)}%</span>` : ""}</td>`;
+  const promptCell = (p) => {
+    if (!p || p.prompt_tokens == null) return `<td class="num">–</td>`;
+    const lost = p.lost || 0;
+    return `<td class="num">${fmt(p.prompt_tokens)}` + (p.reused == null ? "" : ` <span class="${lost ? "chat-again" : "muted"}" title="${lost
+      ? `${fmt(lost)} tokens that this chat had already sent were read again` : "taken from the cache"}">${fmt(p.reused)} reused</span>`) + "</td>";
+  };
+  const againCell = (t) => `<td class="num">${!t ? "–" : t.rereads
+    ? `<span class="chat-again" title="in ${fmt(t.requests)} requests of this chat">${fmt(t.rereads)}× · ${fmt(t.reread_tokens)}</span>` : `<span class="muted">0</span>`}</td>`;
+  const speedCell = (v) => `<td class="num">${v == null ? "–" : `${fmt(v, 1)} tok/s`}</td>`;
+  const tailOf = (s) => (s.tail ? `<div class="muted small chat-tail" title="${esc(s.tail)}">${esc(s.tail)}</div>` : "");
+  const rows = slots.map((s) => {
+    const busy = s.state !== "idle", ctx = s.context_tokens || 0;
+    let doing = `<span class="muted">${ctx ? "waiting for its next turn" : "–"}</span>`;
+    if (s.state === "reading") doing = `<span class="st-badge st-badge--reading">reading the prompt</span> ${fmt(s.prompt_read)} / ${fmt(s.prompt_tokens)}`;
+    else if (busy) doing = `<span class="st-badge st-badge--generating">${esc(s.phase || "generating")}</span> ${fmt(s.generated)} tokens`;
+    let mem = "–";
+    if (ctx) mem = s.kv_ram_mib == null ? "VRAM" : `${mb(s.kv_ram_mib)} RAM <span class="muted" title="${fmt(s.kv_vram_cells)} of its ${fmt(ctx)} cells fit the slot's VRAM window">${fmt(Math.min(100, (100 * (s.kv_vram_cells || 0)) / ctx))}% in VRAM</span>`;
+    const last = busy ? s : s.last;
+    return `<tr><td>${s.slot}</td>${chatCell(s, ctx ? "unnamed" : "empty")}<td>${doing}${busy ? tailOf(s) : ""}</td>${ctxCell(ctx)}
+      <td class="num">${mem}</td>${speedCell(busy ? (s.tok_s_now ?? s.tok_s_req ?? s.tok_s) : last && last.tok_s)}${promptCell(last)}
+      ${againCell(s.chat_totals)}<td class="num">${ago(busy ? s.elapsed_s : s.idle_s)}</td></tr>`;
+  });
+  for (const s of wait) {
+    rows.push(`<tr class="chat-out"><td>–</td>${chatCell(s, "unnamed")}<td><span class="st-badge st-badge--queued">${esc(s.phase || "queued")}</span>
+      <span class="muted">no slot: in the queue, or alone on the solo path</span>${tailOf(s)}</td>${ctxCell((s.prompt_tokens || 0) + (s.generated || 0))}
+      <td class="num">–</td>${speedCell(s.tok_s_now)}<td class="num">${fmt(s.prompt_tokens)}</td>${againCell(s.chat_totals)}<td class="num">${ago(s.elapsed_s)}</td></tr>`);
+  }
+  for (const s of out) {
+    rows.push(`<tr class="chat-out"><td>–</td>${chatCell(s, "unnamed")}<td><span class="st-badge st-badge--error">lost its slot</span>
+      <span class="muted">its next turn reads ${fmt(s.context_tokens)} tokens again</span></td>${ctxCell(s.context_tokens)}
+      <td class="num">–</td>${speedCell(s.last && s.last.tok_s)}${promptCell(s.last)}${againCell(s.chat_totals)}<td class="num">${ago(s.idle_s)}</td></tr>`);
+  }
+  $("chats-body").innerHTML = rows.join("");
+  const active = slots.filter((s) => s.state !== "idle").length;
+  const held = slots.filter((s) => s.state === "idle" && s.context_tokens).length;
+  const t = live.chats_total;
+  $("chats-sum").textContent = `${active} running · ${held} waiting · ${slots.length - active - held} empty slots` +
+    (wait.length ? ` · ${wait.length} outside the slots` : "") + (out.length ? ` · ${out.length} lost their slot` : "") +
+    (t && t.requests ? ` · read again since the start: ${fmt(t.rereads)}× · ${fmt(t.reread_tokens)} tokens` : "");
+  const cells = slots.reduce((a, s) => a + (s.context_tokens || 0), 0);
+  $("chats-note").textContent = (room ? `A slot holds up to ${fmt(room)} tokens. ` : "") + (kv && kv.slot_vram_cells
+    ? `K/V memory: every chat's K/V is in pinned RAM (${fmt(kv.bytes_per_cell / 1024, 1)} KB a token; ${gb(cells * kv.bytes_per_cell, 2)} GB held now), ` +
+      `and VRAM keeps each chat's ${fmt(kv.slot_vram_cells)} most recently used cells per layer; the rest is read from RAM when attention selects it.`
+    : "K/V memory: each slot's K/V is in VRAM.");
+}
+
 function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
@@ -581,6 +646,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   if (ramPct > 92) $("ram-progress").dataset.tone = "danger"; else delete $("ram-progress").dataset.tone;
   $("temp-text").textContent = hw.gpu_temp == null ? "–" : `${fmt(hw.gpu_temp)} °C`;
   $("temp-bar").style.width = hw.gpu_temp == null ? "0%" : `${Math.min(100, hw.gpu_temp)}%`;
+
+  renderChats(live);
 
   // recent requests
   const body = $("req-body");

@@ -28,6 +28,10 @@ The switches kept only for A/B runs (each gives the same bits or a measured alte
 | `--ram-budget GIB` | the low-RAM mode with at most GIB of pinned expert copies |
 | `STRATA_RESIDENT_HEADROOM_GIB=6` | RAM the low-RAM mode leaves free (10 when the pack's size turned it on) |
 | `--no-kv-grow`, `STRATA_KV_GROW=0` | the K/V allocated for the whole context at start |
+| `STRATA_CHAT_RULES=0` | the RAM conversation cache evicts the oldest chat first (default: chats at rest first, chats that wait for a tool last) |
+| `STRATA_SLOT_KEEP_BRANCH=0` / `STRATA_SLOT_IMG_CACHE=0` | a batch slot keeps one turn checkpoint / no conversation with pictures |
+| `STRATA_MSG_CKPT_MIN=2048` | a checkpoint at the start of the last message only this many tokens above what was reused |
+| `STRATA_COLLAPSE_AUDIT=1` | when a request's drafts stop being accepted, the expert cache is checked once against RAM and `experts.bin` (it reads the whole file); by default only the window graphs are captured again |
 | `STRATA_KV_GROW_INIT` / `_STEP` | the K/V's cells at start (16384) and its growth step (8192) |
 | `--vram-reserve-mib N` | VRAM left unused (default 700); also a smaller card's budget on a bigger one |
 | `--pcie-frac F` | a fixed share of decode's cache misses fetched over PCIe (default: upstream's, set from the CPU pool's speed in the first decode windows) |
