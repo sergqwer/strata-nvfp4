@@ -279,8 +279,14 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         // qwen4-load: on a desktop whose RAM is a full standby list the OS first evicts it into 2 MiB runs - measured 9.30 s
         // for this 17 GiB arena after 111 GiB of cached reads (0.00 s otherwise), READY 6.7 -> 16.9 s.  So the allocation runs on
         // a helper thread and is given up after 1.5 s (STRATA_LARGEPAGE_WAIT_MS; -1 waits as before): 4 KiB pages instead.
+        // 0.2.15-nvfp4.10: the request given up still takes its RAM until Windows has handed it over, so both blocks must fit.
+        // Flash-Next's 63 GiB twice do not on a 128 GB PC: right after prepare-model.cmd (130 GB read through the file cache)
+        // the start of 0.2.15-nvfp4.8/.9 ran out of memory.  Without that room it waits for the large pages, as before .8.
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof ms;
+        const bool room_for_both = GlobalMemoryStatusEx(&ms) && (uint64_t) ms.ullAvailPhys >= 2 * (uint64_t) lbytes + (16ull << 30);
         std::string lp_note;
-        void* p = strata::platform::alloc_large_pages_single(lbytes, 1500, lp_note);
+        void* p = strata::platform::alloc_large_pages_single(lbytes, room_for_both ? 1500 : -1, lp_note);
         if (p) {
             got = PageBacking::LargePages;
             note = "large pages (" + std::to_string((unsigned long long) large) + " B, " + lp_note + ")";

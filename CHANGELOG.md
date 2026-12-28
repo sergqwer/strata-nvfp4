@@ -17,8 +17,12 @@ Released 2026-12-28: [release page](https://github.com/sergqwer/strata-nvfp4/rel
   server ends it and the model goes on to its answer or tool call. On a real 72K-token Claude Code request Agent-Venus got
   stuck in 3 of 12 runs without it and in 0 of 12 with it. On for Agent-Venus, off for the other models unless you add it to
   the run config ([Install and run](docs/fork/INSTALL.md)).
+- **Fixed: with large pages enabled (`enable-large-pages.cmd`), Flash-Next could fail to start right after
+  `prepare-model.cmd` ("out of memory", 0.2.15-nvfp4.8 and .9).** With the file cache full, Windows needs several seconds to hand over large pages for the 63 GiB of experts. The engine gave up
+  after 1.5 seconds and took a second 63 GiB in ordinary pages while the first request was still being served, so a 128 GB
+  PC ran out of RAM. Now it gives up only where both blocks fit, else it waits. A second start worked before too.
 - **`start-server.cmd`** no longer prints an error about `ode.exe` at each start (a comment line was broken in two).
-- **Flash-Next and Qwen4 unchanged;** the engines are built from the same source as 0.2.15-nvfp4.9's.
+- **Otherwise Flash-Next and Qwen4 are unchanged:** that memory request is the only change in the engines.
 - **Update:** close the server and run `update.cmd` (`UPDATE.bat` in a clone). No new files for the models you have.
 
 ## 0.2.15-nvfp4.9
