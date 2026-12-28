@@ -5534,6 +5534,21 @@ class SilentEngine(unittest.TestCase):
             engine.proc.poll.return_value = -6
             self.assertIn("a hang it caught", engine.death_note())
 
+    def test_death_note_shows_the_gpu_codes_own_last_words(self):
+        # #43: the kernels end the engine with "<kernel>: <CUDA error>", a line that does not start with "strata"
+        import tempfile
+        engine = self.bare(0.3)
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            engine.proc.poll.return_value = 1
+            for end, want, other in (("fused_gdn_ab: out of memory\n", "fused_gdn_ab: out of memory", "suffix drafts"),
+                                     ("prefill gemm: 2048 shapes warmed\n", "suffix drafts", "warmed")):
+                with open(engine.log_path, "w", encoding="utf-8") as f:
+                    f.write("strata serve: suffix drafts: 28 windows, 109 of 128 drafts accepted\n" + end)
+                note = engine.death_note()
+                self.assertIn(want, note)
+                self.assertNotIn(other, note)
+
     def test_death_note_names_a_finite_rttime_limit_on_signal_9(self):
         # #3238: a hard RLIMIT_RTTIME of 0 (PipeWire without rtkit) kills with -9 and no OOM; say so, not "out of RAM"
         import sys

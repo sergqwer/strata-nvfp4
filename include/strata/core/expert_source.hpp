@@ -674,6 +674,11 @@ struct ExpertDispatch {
     int32_t* res_mut = nullptr;
     std::vector<uint8_t> in_flight;
     std::vector<uint8_t> fetch_mark;   ///< per expert of the layer: routed in the window
+    /// A prompt is read on another thread beside these windows (--batch's concurrent read): it planned its copies from
+    /// `host_res` and reads the resident experts' slots, so no window may admit into one until that read has ended
+    /// (#40 #41: "an expert is neither resident, streamed nor on the peer", an illegal memory access, or another
+    /// expert's weights in the prompt without an error).  Set and cleared by the driver, between windows.
+    bool fetch_hold = false;
     /// STRATA_ADAPT_FETCH: whether the pool can admit into `layer` now (a window still needs a PCIe share there)
     bool fetch_can(int64_t layer) const;
     /// per layer: the PCIe share fetched there since the tier's last round (the tier leaves those layers' fetchable

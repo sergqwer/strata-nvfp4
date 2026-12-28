@@ -1506,6 +1506,11 @@ class StrataEngine:
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
                     "github.com/sergqwer/strata-nvfp4/issues with the log.")
         last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
+        # #43: the GPU code ends the engine with a line of its own ("fused_gdn_ab: out of memory"), not one that starts with
+        # "strata": when such a line is the log's last, it is the reason, and the "strata" line before it explains nothing
+        final = next((x.strip() for x in reversed(tail.splitlines()) if x.strip()), "")
+        if final and re.search(r"error|fail|illegal|out of memory|invalid|not supported|too large|unknown|cannot|refused", final, re.I):
+            last = final[:300]
         if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
                     "report it at github.com/sergqwer/strata-nvfp4/issues with the log.")

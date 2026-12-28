@@ -15919,9 +15919,14 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
+        // set while a prompt is read on a thread of its own beside the batch windows (run_conc): waits for that read's end.
+        // Whatever takes slots from the expert cache calls it first: the read computes from the experts it found there
+        // (#40: an illegal memory access in the prompt's experts, in the first requests, while the windows' graphs are captured).
+        std::function<void()> conc_read_wait;
         // batch-oom: a window graph with no VRAM left (after the verifier freed its own graphs) takes expert cache slots
         if (kvg.on)
             ver.set_vram_relief([&](size_t bytes) -> size_t {
+                if (conc_read_wait) conc_read_wait();
                 if (cudaDeviceSynchronize() != cudaSuccess) return 0;
                 apply_pending(true);   // a swap in flight could still be writing a slot given up here
                 return (size_t) kvg_release((int64_t) bytes);
@@ -17847,6 +17852,7 @@ int main(int argc, char** argv) {
                 return true;
             }
             bool ok;
+            if (conc_read_wait) conc_read_wait();   // (grown before a concurrent read starts, conc_kvg_ready: only if that fell short)
             if (kvg.on && !batch_kv_fresh)
                 ok = kvg_ensure(cells, [&] { cudaDeviceSynchronize(); apply_pending(true); }, owner);
             else {
@@ -21650,6 +21656,11 @@ int main(int argc, char** argv) {
                     bool read_ok = false;
                     in_prompt_read = true;
                     conc_read = true;
+                    drive.d.fetch_hold = true;   // no window admits an expert into the cache under the read (#40 #41)
+                    conc_read_wait = [&] {
+                        std::unique_lock<std::mutex> lk(in_mu);
+                        in_cv.wait(lk, [&] { return done.load(std::memory_order_acquire); });
+                    };
                     strata::prefill::Prefill::set_share_blocked(true);
                     std::thread reader([&] {
                         try {   // (an exception leaving a std::thread ends the process: a failed read instead)
@@ -21698,6 +21709,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     reader.join();
+                    conc_read_wait = nullptr;
+                    drive.d.fetch_hold = false;
                     in_prompt_read = false;
                     conc_read = false;
                     std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms; the slots ran %lld windows meanwhile\n",
