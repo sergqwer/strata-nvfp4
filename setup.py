@@ -10679,12 +10679,13 @@ def main() -> int:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--family", choices=[*NVFP4_FAMILIES, *NVFP4_WITHDRAWN, *FAMILIES, *PREVIEW_FAMILIES,
-                                         *NVFP4_UPSTREAM_ALIAS],
+                                         *QWEN4_GEODE_FAMILIES, *NVFP4_UPSTREAM_ALIAS],
                     help="qwen-nvfp4-gptq (this fork's default) or qwen-nvidia-nvfp4 (NVIDIA's) = the original, censored "
                          "Qwen in NVFP4; qwen-nvfp4-mix (NVFP4 + Q8_0) and qwen-q8 (Q8_0) = more exact, for a 128 GB "
                          "PC; qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, coder, unsloth = the GGUF models; qwen36 = "
                          "Qwen3.6-35B-A3B (upstream's own path: pictures with --vision, several requests at once with "
-                         "--parallel; docs/QWEN36.md); nvfp4 = "
+                         "--parallel; docs/QWEN36.md); qwen4-geode-q4i and qwen4-geode-q4i-uncensored = "
+                         "Qwen4-35B-A3B Geode in 4-bit, this fork's Qwen4 path (docs/QWEN4_35B.md); nvfp4 = "
                          "upstream 0.1.44's name for this fork's NVFP4 packs (--model NVFP4: qwen-nvfp4-gptq, "
                          "NVFP4-NVIDIA: qwen-nvidia-nvfp4)")
     ap.add_argument("--dry-run", action="store_true",
