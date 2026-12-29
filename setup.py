@@ -6429,6 +6429,55 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     return eng
 
 
+def build_q4lite_engine(gpu, yes, llama, meta) -> Path:
+    """strata-nvfp4: the q4_lite engine (Qwen4-35B-A3B Geode) for this PC, as engine/strata-q4lite.exe (Q.ENGINE).
+    build_engine()'s compile with the q4_lite geometry - the second build of release/build-release.cmd.  A source
+    checkout has no ready-made one (FORK_ASSETS ships the Windows bundle only), so the first Qwen4 setup compiles it;
+    the result is stamped in engine/BUILD-q4lite.json and skipped while the source and the cards are the same."""
+    from strata_control import qwen4_geode as Q
+    name = Path(Q.ENGINE).name
+    toolkit = int(meta.get("toolkit", 13))
+    t12 = toolkit == 12
+    eng = engine_dir(toolkit)
+    eng.mkdir(exist_ok=True)
+    exe = eng / name
+    stamp = eng / "BUILD-q4lite.json"
+    qmeta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
+    src = source_hash(ENGINE_SOURCES)
+    archs = sorted({int(x) for x in gpu.get("archs", [gpu["arch"]])})
+    archs = local_build_archs(archs, gpus())                     # #4662: and every other card in the PC
+    built = set(arch_numbers(qmeta.get("archs")))
+    floor = cpu_floor(cpu_info()[1])
+    bdir = ROOT / ("build-q4lite-cuda12" if t12 else "build-q4lite")
+    if exe.is_file() and qmeta.get("source") == "local" and qmeta.get("src") == src \
+            and set(archs) <= built and (qmeta.get("isa_floor") or "") == floor and not stale_binary(exe):
+        ok(f"q4_lite engine already built for this PC: {exe}")
+        return exe
+    say("  Compiling the Qwen4 engine (q4_lite geometry) for " + ", ".join(f"sm_{x}" for x in archs)
+        + " (a few minutes, once) ...")
+    nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit}, yes)
+    cuda_archs = ";".join("120a-real" if x == 120 else f"{x}-real" for x in archs)   # as release/build-release.cmd
+    cmake_build(ROOT, bdir, "strata",
+                ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_PORTABLE=ON",
+                 "-DSTRATA_GEOMETRY=q4_lite", "-DSTRATA_MMQ=ON",
+                 f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
+                 *toolkit_root_defs(nvcc), *ggml_defs(llama), *host_compiler_defs(True),
+                 *engine_defs(archs, toolkit), *isa_floor_defs(floor, bdir, qmeta)],
+                vcvars, "build-strata-q4lite-cuda12.bat" if t12 else "build-strata-q4lite.bat")
+    if stale_binary(bdir / EXE):                                 # #2054: the stamp below is written only for a binary of this source
+        fail(f"the q4_lite build finished without a new engine ({name} is version {binary_engine_version(bdir / EXE)}, "
+             f"this source is {source_version()}): the installed engine and its stamp are left as they were",
+             "the build folder " + str(bdir) + " may be configured for something else: delete it and run this again")
+    shutil.copy2(bdir / EXE, exe)
+    if (bdir / KQ_LIB).exists():                                 # built with it: it goes next to the engine
+        shutil.copy2(bdir / KQ_LIB, eng / KQ_LIB)
+    stamp.write_text(json.dumps({"source": "local", "version": source_version(), "archs": archs, "src": src,
+                                 **({"toolkit": 12} if t12 else {}),
+                                 **({"isa_floor": floor} if floor else {})}, indent=1))
+    ok(f"q4_lite engine compiled: {exe}")
+    return exe
+
+
 # ------------------------------------------------------------------------------------------------ the data folder
 # The model files - the GGUFs, the prepared packs and the MTP layer, 70-120 GB - live in a data folder NEXT TO the
 # Strata folder (`Strata-data`), not inside it: updating Strata by unzipping a new copy used to give a new, empty
@@ -9992,7 +10041,9 @@ def install_qwen4_geode(a, family, gpu, hip, cuda_tk, multi, port, ram, adopted)
     step(4, "the Strata engine")
     llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, None, cuda_tk, "none")
     exe = eng / Path(Q.ENGINE).name
-    if not exe.is_file():
+    if meta.get("source") == "local":                            # a source checkout: compile the q4_lite geometry (or reuse it)
+        exe = build_q4lite_engine(gpu, a.yes, llama, meta)
+    elif not exe.is_file():
         fail(f"this engine ({meta.get('version')}) has no Qwen4 build ({exe.name}): it comes with this fork's ready-made "
              "engine from 0.2.15-nvfp4.8", "run setup again without --build (or use the Windows bundle from the releases page)")
     ok(f"engine: {exe}")

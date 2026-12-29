@@ -190,3 +190,25 @@ long prompts pay a few percent for the verify windows.
 
 Raw reports: [2x MTP](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.md),
 [1x MTP](bench-results/2026-12-03-qwen4-35b-a3b-1x-v100-mtp/README.md).
+
+## 10. The q4_lite engine on a Linux source checkout
+
+Setup compiles it for you: the first time the Qwen4 family is chosen on a source checkout (an engine whose
+`engine/BUILD.json` says `source: local`), setup builds the q4_lite geometry and writes
+`engine/strata-q4lite.exe` (`build_q4lite_engine()` in `setup.py`).  The Windows bundle already ships the exe;
+a ready-made engine has no source to compile, so there it stays a download.
+
+The manual steps, as run on 2026-12-28 (RTX 5070 Ti 16 GB, Gentoo, CUDA 13.5, engine 0.1.61, ~3 min with
+`-j 12`, 115 MB binary):
+
+```sh
+cmake -G Ninja -S . -B build-release-q4lite -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
+      -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON -DSTRATA_GEOMETRY=q4_lite \
+      "-DCMAKE_CUDA_ARCHITECTURES=120a-real" "-DSTRATA_GGML_DIR=" -DSTRATA_MMQ=ON
+NVCC_APPEND_FLAGS="--threads 0" cmake --build build-release-q4lite --target strata -j 12
+cp build-release-q4lite/strata engine/strata-q4lite.exe
+```
+
+The flags are the second build of `release/build-release.cmd` (the q4_lite geometry, portable, the vendored
+GGML, MMQ on, `120a-real` for the card).  Setup keeps its own stamp in `engine/BUILD-q4lite.json` and skips
+the compile while the source and the cards have not changed.

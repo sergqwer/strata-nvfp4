@@ -4,6 +4,17 @@ Every release of Strata NVFP4, the newest first. Each version links to its GitHu
 changed in it; [docs/NVFP4.md](docs/NVFP4.md) has the measurements behind each one. Back to the
 [README](README.md); this page replaces its What's new list.
 
+## Unreleased
+
+- **Qwen4 on a Linux source checkout.** Setup now compiles the q4_lite engine (`engine/strata-q4lite.exe`) the
+  first time the Qwen4 family is chosen from a source checkout (~3 min on an RTX 5070 Ti, CUDA 13.5, engine
+  0.1.61). Before, only the Windows bundle shipped it, and the Qwen4 menu entry failed with "no Qwen4 build"
+  on Linux. The compile is stamped in `engine/BUILD-q4lite.json` and skipped while the source and the cards are
+  the same; a Flash-Next-only install pays nothing. Docs: [Qwen4-35B-A3B](docs/QWEN4_35B.md), section 10.
+- **`--family` accepts the Qwen4 Geode families.** `./setup.sh --family qwen4-geode-q4i-uncensored` used to be
+  refused at argument parsing although the menu, the peek validation and the launch path all accept them; the
+  menu was the only way in.
+
 ## 0.2.15-nvfp4.9
 
 Released 2026-12-06: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.9).
