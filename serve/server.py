@@ -968,16 +968,25 @@ class ConvCacheLog:
         return dict(self.state)
 
 
+#: this fork: the engine keeps as many conversations as its RAM budget holds unless it is given a number
+#: (--conversation-cache-slots); the encoded prompts kept beside them (a few MB each at 100K tokens) stop here
+AUTO_KEPT_PROMPTS = 16
+
+
 def conversation_slots(engine) -> int | None:
-    """How many conversations the engine's cache holds: its --conversation-cache-slots argument, which is known
-    before the engine has started (a lazy start has reported no INFO line yet), else the INFO line it reported."""
-    args = engine.spawn[1] if hasattr(engine, "spawn") else []
-    if "--conversation-cache-slots" in args[:-1]:
+    """How many conversations' prompts to keep encoded: the engine's --conversation-cache-slots argument, which is
+    known before the engine has started (a lazy start has reported no INFO line yet), else the INFO line it reported;
+    AUTO_KEPT_PROMPTS where the engine keeps as many as fit."""
+    args = engine.spawn[1] if hasattr(engine, "spawn") else None
+    if args and "--conversation-cache-slots" in args[:-1]:
         try:
             return int(args[args.index("--conversation-cache-slots") + 1])
         except ValueError:
             pass
-    slots = (getattr(engine, "info", None) or {}).get("conversation_cache_slots")
+    info = getattr(engine, "info", None) or {}
+    slots = info.get("conversation_cache_slots")
+    if info.get("conversation_cache_auto") or (args is not None and not isinstance(slots, int)):
+        return AUTO_KEPT_PROMPTS
     return slots if isinstance(slots, int) else None
 
 
@@ -987,7 +996,7 @@ def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) 
     mib = info.get("conversation_cache_mib")
     last = hist[-1] if hist else None
     return {"enabled": isinstance(mib, int) and mib > 0, "budget_mib": mib if isinstance(mib, int) else None,
-            "slots": info.get("conversation_cache_slots"), **parked,
+            "slots": info.get("conversation_cache_slots"), "auto": bool(info.get("conversation_cache_auto")), **parked,
             "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
             "last_reused": last.get("reused") if last else None,

@@ -2138,8 +2138,10 @@ class IncrementalPrompts(unittest.TestCase):
                          .prompts.keep, 6)
         self.assertEqual(self.lazy_service(["--conversation-cache-slots", "x"], conversation_cache_slots=3)
                          .prompts.keep, 3)
-        self.assertEqual(self.lazy_service(["--conversation-cache-slots"]).prompts.keep, 4)
-        self.assertEqual(self.lazy_service([]).prompts.keep, 4)
+        # this fork: no number - the engine keeps what fits its RAM budget, the server a bounded number of prompts
+        for args, info in ((["--conversation-cache-slots"], {}), ([], {}), (["--conversation-cache-slots", "auto"], {}),
+                           ([], {"conversation_cache_slots": 64, "conversation_cache_auto": 1})):
+            self.assertEqual(self.lazy_service(args, **info).prompts.keep, 16)
 
     def test_without_a_slot_setting_four_prompts_are_kept(self):
         svc = self.service()

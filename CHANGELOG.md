@@ -4,6 +4,18 @@ Every release of Strata NVFP4, the newest first. Each version links to its GitHu
 changed in it; [docs/NVFP4.md](docs/NVFP4.md) has the measurements behind each one. Back to the
 [README](README.md); this page replaces its What's new list.
 
+## 0.2.15-nvfp4.13
+
+Released 2026-12-29: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.13).
+
+- **The RAM cache keeps as many conversations as fit its memory**, not at most 4. Each is charged its real size, which follows from
+  the model, its length and the K/V format, so the limit is the RAM you give it (`--conversation-cache-mib`). Same 16 GiB, simulated
+  agents: with 6 chats on Flash-Next 0 turns read their conversation again instead of 11-12, with 8 chats on Qwen4-35B-A3B 0
+  instead of 1 ([measurements](docs/DETAILS.md)).
+- The engine log says about how many conversations fit, the Monitor tab how many more. `--conversation-cache-slots N` still sets
+  an upper limit; **if your run config has it (`4`, say), remove it** or clear "Dialogs kept in RAM" in the settings.
+- **Update:** close the server and run `update.cmd` (`UPDATE.bat` in a clone). No new files for the models you have.
+
 ## 0.2.15-nvfp4.12
 
 Released 2026-12-29: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.12).

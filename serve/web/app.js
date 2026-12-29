@@ -437,9 +437,12 @@ function renderConvCache(c) {
   const pct = (a, b) => (b ? `${Math.min(100, (100 * a) / b)}%` : "0%");
   $("cc-bars").hidden = !c.enabled;
   if (c.enabled) {
-    $("cc-slots-text").textContent = `${fmt(c.parked)} / ${fmt(c.slots)}`;
-    $("cc-slots-bar").style.width = pct(c.parked, c.slots);
     const budget = c.budget_mib * 1048576;
+    // this fork, no number given: the RAM is the limit - how many more of the parked ones' average size fit
+    const more = c.auto && c.parked && c.bytes ? Math.min(c.slots - c.parked, Math.max(0, Math.floor((budget - c.bytes) / (c.bytes / c.parked)))) : 0;
+    $("cc-slots-text").textContent = !c.auto ? `${fmt(c.parked)} / ${fmt(c.slots)}`
+      : c.parked ? `${fmt(c.parked)} · room for about ${fmt(more)} more` : "0 · as many as fit the memory";
+    $("cc-slots-bar").style.width = pct(c.parked, c.auto ? c.parked + more : c.slots);
     $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB`;
     $("cc-mem-bar").style.width = pct(c.bytes, budget);
   }
@@ -453,7 +456,7 @@ function renderConvCache(c) {
     ["Last switch", c.enabled ? event : null],
   ]);
   $("cc-note").textContent = c.enabled
-    ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
+    ? "A request that continues a parked conversation gets its state back instead of reading it again; when the memory is full, a chat at rest goes first."
     : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
 }
 

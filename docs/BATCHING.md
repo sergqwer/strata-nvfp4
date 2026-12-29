@@ -69,7 +69,7 @@ Recommended for one user with an agent client (Claude Code): the conversation ca
 (the RAM is a cap; 45 GiB were free after loading on a 128 GB PC):
 
 ```
-"args": [ ..., "--conversation-cache-mib", "16384", "--conversation-cache-slots", "8" ],
+"args": [ ..., "--conversation-cache-mib", "16384" ],
 "env": { "STRATA_PARK_REWIND_MAX": "8192" }
 ```
 
@@ -92,7 +92,8 @@ turn the moment the last one ends. From 0.2.15-nvfp4.12:
 - **The Monitor tab lists the chats**: which one each slot holds, what it is doing, its context, and how much it had to read
   again.
 
-What is left: after a compaction the chat comes back with a new prompt and gets the least recently used slot, which may be another
+What is left in the slots (a chat that lost its slot comes back from the RAM cache, which keeps as many chats as fit it from
+0.2.15-nvfp4.13): after a compaction the chat comes back with a new prompt and gets the least recently used slot, which may be another
 chat's; and a request that runs alone outside the slots keeps nothing when the next one comes. In a real 48-minute session with
 7 sub-agents 38 of 582 turns still read their conversation again (with an earlier version of these rules 25 of 184).
 

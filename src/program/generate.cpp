@@ -1148,7 +1148,12 @@ struct Options {
     /// the PLE history (~118 MB of host RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = 6;
     int64_t conversation_cache_mib = -1; // host RAM for independent conversations; -1: not given, --serve sizes it from the free RAM (#3493), 0: off
-    int conversation_cache_slots = 4;
+    /// This fork: -1 ("auto", the default) = as many parked conversations as conversation_cache_mib holds.  Every one is
+    /// charged its real size - the model's layers, its length, the K/V format - so the RAM budget is the limit, and a
+    /// count beside it only threw chats out with most of that RAM unused (4 of 20K tokens: 1.9 of 16 GiB).
+    int conversation_cache_slots = -1;
+    bool conversation_cache_auto = false;   ///< set when the options are read: conversation_cache_slots is the bound below
+    static constexpr int kAutoConversations = 64;   ///< the bound under "auto": every lookup walks the parked conversations
     int64_t conversation_cache_min_free_mib = 2560;
     /// --serve: park only conversations of at least this many tokens.  Every parked conversation costs one of
     /// conversation_cache_slots whatever its length, so without it a client that interleaves short side requests
@@ -1376,7 +1381,7 @@ void usage() {
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
-                 "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
+                 "  --conversation-cache-slots N|auto  --serve: at most N parked conversations (default auto: as many as fit the RAM budget)\n"
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560);\n"
                  "                       below it the parked conversations give RAM back, oldest first\n"
@@ -4146,6 +4151,7 @@ int main(int argc, char** argv) {
                  a == "--session-min-free-mib" || a == "--memory-limit-mib" || a == "--conversation-disk-mib" ||
                  a == "--conversation-disk-ttl-min" || a == "--conversation-disk-sync-s") {
             const std::string value = next(a.c_str());
+            if (a == "--conversation-cache-slots" && value == "auto") { o.conversation_cache_slots = -1; continue; }
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
             const int64_t limit = (a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens" ||
@@ -4765,6 +4771,10 @@ int main(int argc, char** argv) {
             cudaFree(0);                    // registration has to map into every context). Forced here, that
             cudaSetDevice(0);               // mapping lands on the register itself, whose sliced-pin fallback
         }                                   // (#243 / STRATA_ARENA_PIN_GIB) can already take over.
+    }
+    if (o.conversation_cache_slots < 0) {
+        o.conversation_cache_auto = true;
+        o.conversation_cache_slots = Options::kAutoConversations;
     }
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
@@ -14454,9 +14464,9 @@ int main(int argc, char** argv) {
                 }
                 o.conversation_cache_mib = strata::core::auto_conversation_cache_mib(cache_room, o.conversation_cache_min_free_mib);
                 if (o.conversation_cache_mib > 0)
-                    std::fprintf(stderr, "strata serve: conversation cache sized from the free RAM: %lld MiB for up to %d parked "
+                    std::fprintf(stderr, "strata serve: conversation cache sized from the free RAM: %lld MiB for parked "
                                          "conversations, so an agent's next turn reuses its prompt (--conversation-cache-mib N sets it, 0 turns it off)\n",
-                                 (long long) o.conversation_cache_mib, o.conversation_cache_slots);
+                                 (long long) o.conversation_cache_mib);
                 else
                     std::fprintf(stderr, "strata serve: conversation cache off: not enough free RAM to park conversations "
                                          "(--conversation-cache-mib N asks for one anyway)\n");
@@ -14498,6 +14508,33 @@ int main(int argc, char** argv) {
                 const uint64_t layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0);
                 park_ckpt_bytes = (size_t) (z.gdn + (ss.ple_hist != nullptr ? z.ple : 0) + layers * ((uint64_t) z.tail + z.dead + z.block_pos));
             }
+        }
+        // This fork: what the RAM budget holds, said once - with this model, K/V format and context (one GPU; a layer split's
+        // conversations are charged their real size as well, only not named here)
+        if (o.serve && o.conversation_cache_auto && conversations.enabled() && stages.empty()) {
+            auto dialog_bytes = [&](int64_t tokens) -> size_t {
+                const std::vector<int32_t> ids((size_t) std::max<int64_t>(tokens, 1), 0);
+                const std::vector<strata::core::ConversationImageKey> no_images;
+                const std::vector<strata::core::ConversationCheckpoint> no_checks;
+                size_t n = 0;
+                std::string why;
+                if (!strata::core::conversation_snapshot_bytes({ids, no_images, no_checks, true}, ss, g,
+                                                               use_mtp ? &mtp.kv_state() : nullptr, n, why)) return 0;
+                return n + (size_t) std::min(o.prompt_cache, 6) * park_ckpt_bytes;
+            };
+            const size_t budget = (size_t) o.conversation_cache_mib << 20;
+            std::string sizes;
+            for (const int64_t tokens : {(int64_t) 16384, (int64_t) 65536, o.max_context}) {
+                const size_t n = tokens <= o.max_context ? dialog_bytes(tokens) : 0;
+                if (n == 0 || (tokens == o.max_context && tokens <= 65536 && !sizes.empty())) continue;
+                char s[96];
+                std::snprintf(s, sizeof s, "%s%zu of %lldK tokens (%.1f GiB each)", sizes.empty() ? "" : ", ",
+                              std::min<size_t>(budget / n, (size_t) o.conversation_cache_slots), (long long) (tokens / 1024),
+                              (double) n / (1ull << 30));
+                sizes += s;
+            }
+            std::fprintf(stderr, "strata serve: conversation cache: as many conversations as fit %.1f GiB of RAM: about %s\n",
+                         (double) budget / (1ull << 30), sizes.empty() ? "(size unknown)" : sizes.c_str());
         }
         const strata::core::ParkPoolPlan park_plan = strata::core::park_pool_plan(cache_mib_now, park_ckpt_bytes);
         // the checkpoint pool: on by default in a single-stage serve with a cache (STRATA_CKPT_POOL=0 turns it off), as before when asked for
@@ -17174,7 +17211,7 @@ int main(int argc, char** argv) {
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
-                        "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
+                        "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d conversation_cache_auto=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d "
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
@@ -17187,7 +17224,7 @@ int main(int argc, char** argv) {
                         o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
                         pool.workers(), o.pcie_frac,
-                        o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
+                        o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots, o.conversation_cache_auto ? 1 : 0,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
                         // the prompt path: its chunk cap (the VRAM command's relend can lower it later), the stages a

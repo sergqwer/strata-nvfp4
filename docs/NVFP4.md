@@ -1152,7 +1152,7 @@ fork's branches.
 - **New entries.** All are kept in the run config and used from the next start; an empty field is the default.
   - **Dialogs.**
     - `parallel`: dialogs at once, `--batch N`, 1-8. Empty: one at a time.
-    - The RAM cache: `--conversation-cache-slots` (default 4) and `--conversation-cache-mib` (empty: off).
+    - The RAM cache: `--conversation-cache-slots` (default: as many as fit) and `--conversation-cache-mib` (empty: off).
     - The disk tier: `--conversation-disk-dir`, `--conversation-disk-mib` (default 32768) and
       `--conversation-disk-persist`.
     - A key that needs another one is refused with its name: slots or a folder without RAM, a disk size or persist

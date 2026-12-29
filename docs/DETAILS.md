@@ -729,7 +729,7 @@ system prompt with a billing header that changes on every request; the server pi
 | `--prompt-cache-spread` (opt-in) | The checkpoint that leaves is the one whose removal leaves the smallest gap, so the kept points thin out geometrically back from the end. An agent that rewrites its history a few thousand tokens back then resumes near the edit instead of at the system prompt. Same RAM. |
 | `"strata_checkpoint": false` (per request) | A one-shot request that no later request continues saves no checkpoints and keeps no session. |
 | `"strata_prefix": {"messages": 1}` (per request, opt-in) | One long document, many questions. Marks where the document ends: `{"messages": 1}`, `{"message": 0, "chars": 210000}` or `{"tokens": 12345}`. The checkpoint at the boundary is pinned, so 20 questions cost one read of the document. One pinned prefix at a time per engine; needs `--prompt-cache 3` or more; a malformed field is a 400. See [RESEARCH_RUNS.md](RESEARCH_RUNS.md). |
-| `--conversation-cache-mib N`, `--conversation-cache-slots N` | Park conversations in a bounded host-RAM cache so alternating requests (controller and worker histories, sub-agents) reuse their prompts. Without `--conversation-cache-mib` the budget is 40% of the RAM left above `--conversation-cache-min-free-mib` once the model is loaded, at most 8192 MiB in steps of 256, off when under 1024; the engine log says which. `0` turns it off. It preserves histories; it does not run requests at once. |
+| `--conversation-cache-mib N`, `--conversation-cache-slots N` | Park conversations in a bounded host-RAM cache so alternating requests (controller and worker histories, sub-agents) reuse their prompts. Without `--conversation-cache-mib` the budget is 40% of the RAM left above `--conversation-cache-min-free-mib` once the model is loaded, at most 8192 MiB in steps of 256, off when under 1024; the engine log says which. `0` turns it off. This fork: without `--conversation-cache-slots` (or with `auto`) the cache keeps as many conversations as fit that RAM, at most 64, each charged its real size; the engine log says about how many that is for this model, K/V format and context. A number is an upper limit beside the RAM. It preserves histories; it does not run requests at once. |
 | `--conversation-cache-min-tokens N` | Park only conversations of at least N tokens, so short side requests do not evict a long conversation. Default `0` (park all). |
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
 | `--tool-token ID` (this fork) | The token that opens a tool call, for the chat rules below. Default `248058`; `-1` = off. |
@@ -789,7 +789,7 @@ oldest-first rule those summaries took the places of chats that were about to go
 - A conversation is not parked when it could only push out chats that wait for a tool.
 - When a prompt quotes the summary an earlier request ended with (a compacted chat), the copies of the old chat count as at rest.
 
-Measured with simulated agents (4 places of 16 GiB in all, RTX 5090, one run each), the turns that read their conversation again:
+Measured with simulated agents (at most 4 conversations in 16 GiB, RTX 5090, one run each), the turns that read their conversation again:
 
 | | oldest first | the chat rules |
 | --- | ---: | ---: |
@@ -798,7 +798,17 @@ Measured with simulated agents (4 places of 16 GiB in all, RTX 5090, one run eac
 | Qwen4-35B-A3B, 4 chats | 1 | 0 |
 | Qwen4-35B-A3B, 6 chats | 22 | 5 |
 
-With more chats that wait for a tool than places, the oldest of them is still read again.
+**As many conversations as fit (from 0.2.15-nvfp4.13).** The limit of 4 threw chats out while most of the RAM was unused: 4
+conversations of about 20K tokens on Qwen4-35B-A3B took 1.9 of the 16 GiB. The same 16 GiB without that limit, same test (the turns that
+read their conversation again; one run each, two for the first cell):
+
+| | at most 4 | as many as fit |
+| --- | ---: | ---: |
+| Flash-Next, 6 chats | 12 and 11 | 0 |
+| Qwen4-35B-A3B, 8 chats on 8 slots | 1 | 0 |
+
+When the chats do not fit the RAM, some are still read again: a longer conversation takes more of it (Flash-Next: about 1 GiB at 13K
+tokens, 2.2 GiB at 100K).
 
 
 ### Session files (disk)

@@ -59,8 +59,9 @@ EDITABLE = [
      "(-10%); a layer split over 2 GPUs with 4 at once 95.6 instead of ~147 tok/s (-35%)"),
     # this fork: dialogs kept between requests - the engine's conversation cache and its disk tier
     ("conversation_cache_slots", ("arg", "--conversation-cache-slots"),
-     "Dialogs kept in RAM between requests: at most this many (engine default 4). Needs the RAM below; without it "
-     "only the last dialog is kept, and another one is read again from its start"),
+     "Dialogs kept in RAM between requests: at most this many. Empty: as many as fit the RAM below, which is best "
+     "almost always (a dialog takes what its model, length and K/V format need). Without that RAM only the last dialog "
+     "is kept, and another one is read again from its start"),
     ("conversation_cache_mib", ("arg", "--conversation-cache-mib"),
      "RAM for the kept dialogs, in MiB (empty or 0: off). Measured per dialog: 0.5 GB at 8K tokens, 1 GB at 32K, "
      "2.2 GB at 100K; 16384 kept 8 agents' dialogs (back in 0.2-0.6 s instead of 1-11 s read again)"),
@@ -87,7 +88,7 @@ SPEC = {k: kind for k, kind, _ in EDITABLE}
 SECTIONS = {"sampling.temperature": "Sampling defaults", "reasoning_budget_tokens": "Requests",
             "idle_unload_s": "Loading and the engine", "parallel": "Dialogs", "max_context": "Context"}
 # what an empty field means, where "default" says too little (the page's placeholder / first choice)
-DEFAULTS = {"conversation_cache_slots": "default: 4", "conversation_cache_mib": "off", "conversation_disk_dir": "off",
+DEFAULTS = {"conversation_cache_slots": "as many as fit", "conversation_cache_mib": "off", "conversation_disk_dir": "off",
             "conversation_disk_mib": "default: 32768", "conversation_disk_persist": "default: off",
             "update_check": "default: on"}
 TRAINED_CTX = 262144      # the model's trained context (Qwen3.8-Flash-Next: every family setup installs)
