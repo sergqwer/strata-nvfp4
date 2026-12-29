@@ -432,6 +432,8 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | What the model is doing now | `GET /status`, `GET /slots` (busy or idle, with `n_prompt_tokens`; one entry per slot with `--batch`) |
 | Save or restore the conversation to a file | `POST /slots/0?action=save\|restore` ([session files](#session-files-disk)) |
 | Everything the Monitor tab shows | `GET /metrics` (JSON) |
+| Check the expert cache against RAM and the model file; the report is in the engine's log (this fork, debugging) | `POST /v1/audit` |
+| Capture the engine's CUDA graphs again (this fork, debugging) | `POST /v1/regraph` |
 | The same for Prometheus with vLLM's metric names | `GET /metrics` with `Accept: text/plain` or `?format=prometheus` |
 | Request totals in llama-server's metric names | `GET /metrics/prometheus` |
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
@@ -787,9 +789,16 @@ oldest-first rule those summaries took the places of chats that were about to go
 - A conversation is not parked when it could only push out chats that wait for a tool.
 - When a prompt quotes the summary an earlier request ended with (a compacted chat), the copies of the old chat count as at rest.
 
-Measured with simulated agents (4 places of 16 GiB in all, RTX 5090): 4 chats at once lost 0 turns to a full re-read instead of 2,
-6 chats 19 instead of 24 with Flash-Next and 5 instead of 22 with Qwen4-35B-A3B. More chats that wait for a tool than places
-still means that the oldest of them is read again.
+Measured with simulated agents (4 places of 16 GiB in all, RTX 5090, one run each), the turns that read their conversation again:
+
+| | oldest first | the chat rules |
+| --- | ---: | ---: |
+| Flash-Next, 4 chats | 2 | 0 |
+| Flash-Next, 6 chats | 24 | 19 |
+| Qwen4-35B-A3B, 4 chats | 1 | 0 |
+| Qwen4-35B-A3B, 6 chats | 22 | 5 |
+
+With more chats that wait for a tool than places, the oldest of them is still read again.
 
 
 ### Session files (disk)

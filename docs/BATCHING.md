@@ -94,7 +94,7 @@ turn the moment the last one ends. From 0.2.15-nvfp4.12:
 
 What is left: after a compaction the chat comes back with a new prompt and gets the least recently used slot, which may be another
 chat's; and a request that runs alone outside the slots keeps nothing when the next one comes. In a real 48-minute session with
-7 sub-agents 38 of 582 turns still read their conversation again (a 15-minute one before the second checkpoint: 25 of 184).
+7 sub-agents 38 of 582 turns still read their conversation again (with an earlier version of these rules 25 of 184).
 
 ## Turning it on
 
