@@ -123,7 +123,6 @@ def quoted(path: str) -> str:
 class BasaltLines:
     """What StrataEngine does otherwise when the engine is strata-nano.  The class in serve/server.py sets `died` (EngineDied)."""
     died: type = RuntimeError
-    EOS_IDS = nemochonk_dialect.EOS_IDS
     YIELDS_MAX = 0                       # no BYIELD: a long prompt read is not interrupted for a short one
     BGEN_REFUSALS_MAX = 300              # a BWAIT is asked again every SLOT_PARK_S until a running request gives its room back
     _drop_own = False
@@ -134,6 +133,9 @@ class BasaltLines:
         """A lone request may run outside the slots (GEN).  Not on an engine whose slots share one KV pool or whose slot 0 is that session."""
         info = self.info or {}
         return not (info.get("continuous") or info.get("slot0_solo"))
+
+    def _is_eos(self, t: int) -> bool:
+        return t in nemochonk_dialect.EOS_IDS
 
     # the stream
     def _engine_lines(self, proc):
