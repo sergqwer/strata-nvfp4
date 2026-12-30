@@ -2,17 +2,17 @@
 
 **Qwen3.8-Flash-Next (125B hybrid MoE) with NVFP4 experts on one RTX 20, 30, 40 or 50 card (12 GB of VRAM or more)
 and 64 GB of RAM or more, and Qwen4-35B-A3B with Geode's q4i GPTQ pack on any RTX 20-50 card with 8 GB of VRAM and
-32 GB of RAM (6 GB with 48 GB) - text and pictures.** A fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), on upstream 0.2.15
+32 GB of RAM (6 GB with 48 GB), and Mistral 5 Nano 95B on an RTX 50 card - text and pictures.** A fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), on upstream 0.2.15
 (its engine, server and setup; not its app or installers). Setup installs, ready-made from Hugging Face, the original
 Qwen3.8-Flash-Next in NVFP4 (our GPTQ, or NVIDIA's checkpoint converted), its agentic fine-tune Agent-Venus-125BA6B by
-the same GPTQ, or Qwen4-35B-A3B Geode q4i, censored as their makers ship them; for Qwen's models an opt-in switch turns
-the censorship off. Upstream's GGUF models are still offered.
+the same GPTQ, Qwen4-35B-A3B Geode q4i, or Mistral 5 Nano, censored as their makers ship them; for Qwen's models and Mistral 5
+Nano an opt-in switch turns the censorship off. Upstream's GGUF models are still offered.
 
 ## Get started
 
 Windows: download `strata-nvfp4-v<version>-windows-x64.zip` from the [latest release](https://github.com/sergqwer/strata-nvfp4/releases/latest),
 run `prepare-model.cmd` and pick the model (or name it: `prepare-model.cmd flash-next`, `venus`,
-`qwen4` or `qwen4-uncensored`), then `start-server.cmd` ([its README](release/windows/README.md)). Or clone this repository and
+`qwen4`, `qwen4-uncensored`, `nano` or `nano-uncensored`), then `start-server.cmd` ([its README](release/windows/README.md)). Or clone this repository and
 run `START-HERE.bat` (Linux: `./setup.sh`) and choose the model there. The full steps and what the PC needs:
 [Install and run](docs/fork/INSTALL.md).
 
@@ -63,6 +63,34 @@ the memory classes are real but the bandwidth is the 5090's: real cards of that 
   with it on. What the model writes with it on is your responsibility.
 - **Minimum:** an RTX 20 (Turing) or newer with 8 GB of VRAM and 32 GB of RAM, or 6 GB and 48 GB; ~45 GB of disk.
   Below that setup says why and stops.
+
+## Mistral 5 Nano 95B Preview
+
+[Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (95B MoE, 7B active, text and
+pictures) in the release's own MXFP4 experts, bit for bit: one 59.2 GB file,
+[jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt). It runs on `engine\strata-nano.exe`, built
+from [Basalt](https://github.com/jesdga95/basalt) 0.12.0's Mistral engine (`engines/basalt`, MIT) behind this fork's server.
+
+- **PC:** a GeForce RTX 50 card with 16 GB of VRAM or more and 64 GB of RAM or more. The engine's 4-bit kernels exist for that generation alone,
+  so setup refuses older cards.
+
+| PC | context | prompt tok/s (16K / 64K) | decode tok/s (conversation / structured / prose) |
+| --- | ---: | ---: | ---: |
+| RTX 5090 32 GB, 128 GB | 524,288 | 16,073 / 20,873 | 355 / 1,845 / 367 |
+| 16 GB card, 64 GB * | 262,144 | 12,922 / 17,498 | 180 / 682 / 223 |
+
+int8 K/V, one request, the model's MTP block drafting, the card at 600 W. \* the RTX 5090 with its VRAM and the PC's RAM limited
+to that size: a real 16 GB card has less bandwidth and is slower.
+
+- **Thinking:** the model always thinks; `reasoning_effort` is `low`, `high` (default) or `max`. It is a preview and can repeat
+  its own reasoning in very long sessions; the server notices a thinking loop and closes it (`"reasoning_loop_recovery": "close"`).
+- **Uncensored:** this fork's refusal mask ([data/uncensor](data/uncensor/README.md)) is always loaded; `prepare-model.cmd
+  nano-uncensored` makes it on by default, and the chat page's *Disable censorship* switch or the API field `"uncensored"`
+  changes it per request. On 134 held-out harmful requests the model declined none and dodged 11 (18 were still
+  thinking at the test's limit). What it writes with the
+  mask on is your responsibility.
+- **License:** Mistral 5 Ecosystem Open-Weight License, a modified MIT; offering the model as a service, or revenue above
+  1 billion US dollars, needs a licence from Mistral.
 
 ## Flash-Next models
 
@@ -165,6 +193,8 @@ files by hand.
   geometry), which this fork's Qwen4 engine is ported from; Basalt's Qwen4 tile attention scheme; and
   [qwengine](https://github.com/satellitedown/qwengine) by satellitedown (Apache-2.0), whose DFlash2 tap and adaptive
   speculation controller (`include/strata/spec/spec_controller.hpp`, opt-in) this fork took.
+- Mistral 5 Nano: the model by Mistral ([mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)),
+  the MXFP4 pack and the engine by Basalt's author; its chat dialect and Tekken tokenizer in this server come from upstream Strata.
 - The models: [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team (Qwen Community
   License 1.0); NVIDIA's [NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) and
   [FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoints (the NVIDIA Open Model License; FP4-Local: the NVIDIA Open Model Agreement);

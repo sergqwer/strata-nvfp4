@@ -4,6 +4,19 @@ Every release of Strata NVFP4, the newest first. Each version links to its GitHu
 changed in it; [docs/NVFP4.md](docs/NVFP4.md) has the measurements behind each one. Back to the
 [README](README.md); this page replaces its What's new list.
 
+## 0.2.15-nvfp4.14
+
+Not released yet.
+
+- **Mistral 5 Nano 95B Preview**, text and pictures, on GeForce RTX 50 cards: `prepare-model.cmd nano` (setup: *Mistral 5 Nano 95B
+  Preview*). RTX 5090: 355 tok/s in a conversation, 1,845 on structured output, a 64K prompt at 20,873 tok/s, 524,288 tokens of
+  context. It has an engine of its own, `strata-nano.exe`, built from [Basalt](https://github.com/jesdga95/basalt) 0.12.0's Mistral
+  engine (MIT), behind the same server and API ([README](README.md#mistral-5-nano-95b-preview)).
+- **Its censorship switch:** a new refusal mask, off unless you choose `nano-uncensored` or send `"uncensored": true`
+  ([how it was made and measured](data/uncensor/README.md)).
+- The other models' engines are unchanged.
+- **Update:** close the server and run `update.cmd` (`UPDATE.bat` in a clone). No new files for the models you have.
+
 ## 0.2.15-nvfp4.13
 
 Released 2026-12-29: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.13).

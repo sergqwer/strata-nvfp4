@@ -37,7 +37,8 @@ FILES: dict[tuple[str, str, str], tuple[int, str]] = {
 }
 
 TRAINED_CONTEXT = 1048576
-CONTEXT = 262144
+CONTEXT = 524288                             # with a 32 GB card: measured, no slower than 262,144
+CONTEXT_SMALL = 262144
 MIN_CC = 120                                 # RTX 50 (Blackwell): the engine has no other code
 
 
@@ -46,6 +47,7 @@ class Plan:
     context: int
     vram_reserve_mib: int
     ram_cache_mib: int                       # parked conversations in RAM
+    ram_free_mib: int                        # ... while this much RAM stays free
     notes: list[str] = field(default_factory=list)
 
 
@@ -59,9 +61,12 @@ def plan(hw: Hardware) -> Plan:
     if hw.ram_gib and hw.ram_gib < 60:
         raise Unsupported(f"{hw.ram_gib:.0f} GB of RAM is installed; this model needs 64 GB or more (the experts the card does not "
                           "hold wait in page-locked RAM)")
-    p = Plan(CONTEXT, 700, 16384 if hw.ram_gib >= 120 else 4096)
+    ram = hw.ram_gib or 128.0
+    # 16 GB of VRAM with 64 GB of RAM (emulated): 8.2 GiB of RAM stayed free with no conversation parked
+    cache, free = (16384, 8192) if ram >= 120 else (8192, 8192) if ram >= 90 else (2048, 6144)
+    p = Plan(CONTEXT if gib >= 30 else CONTEXT_SMALL, 700, cache, free)
     if gib < 30:
-        p.notes.append("measured on an RTX 5090 with 128 GB of RAM only: a smaller card keeps fewer experts in VRAM and is slower")
+        p.notes.append("measured on an RTX 5090, a 16 GB card only as a limit on it: a smaller card keeps fewer experts in VRAM and is slower")
     p.notes.append("a preview model: in very long sessions it can repeat its own reasoning; the server closes a thinking loop when it sees one")
     return p
 
@@ -72,6 +77,7 @@ def engine_args(p: Plan, model_dir: str = MODEL_DIR, mask: str = MASK) -> list[s
     return ["--model", f"{m}/{PACK}", "--max-context", str(p.context), "--kv", "int8", "--stop-eos", "--vision",
             "--vram-reserve-mib", str(p.vram_reserve_mib),
             "--conversation-cache-mib", str(p.ram_cache_mib), "--conversation-cache-slots", "64",
+            "--conversation-cache-min-free-mib", str(p.ram_free_mib),
             "--adapter", f"{mask},mode=project,name=uncensored"]
 
 

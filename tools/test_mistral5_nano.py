@@ -30,15 +30,16 @@ class Plan(unittest.TestCase):
                          (N.Hardware(32607, 32, 120, "RTX 5090"), "64 GB")):
             with self.assertRaisesRegex(N.Unsupported, word):
                 N.plan(hw)
-        self.assertEqual(N.plan(PC).context, 262144)
-        self.assertEqual(N.plan(N.Hardware(16303, 64, 120)).context, 262144)          # never a shorter context on a smaller PC
+        big, small = N.plan(PC), N.plan(N.Hardware(16303, 64, 120))
+        self.assertEqual((big.context, small.context), (524288, 262144))             # never under 262,144
+        self.assertEqual((big.ram_cache_mib, small.ram_cache_mib), (16384, 2048))    # 64 GB: the experts take most of it
 
     def test_run_config(self):
         for unc in (False, True):
             c = N.run_config(N.plan(PC), uncensored=unc)
             a = c["args"]
             self.assertEqual((c["arch"], c["exe"], c["uncensored"]), ("nemochonk", "engine/strata-nano.exe", unc))
-            self.assertEqual(a[a.index("--max-context") + 1], "262144")
+            self.assertEqual(a[a.index("--max-context") + 1], "524288")
             self.assertEqual(a[a.index("--kv") + 1], "int8")
             self.assertIn(N.MASK + ",mode=project,name=uncensored", a)                # loaded either way, the switch picks it
             self.assertEqual(c["sampling"], {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})

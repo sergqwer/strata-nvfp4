@@ -42,7 +42,7 @@ harmless prompts flagged. The vector works unchanged on all three quants, with n
 IQ2_XS loops in long greedy agentic thinking by itself (3 of 3 without the vector); the vector does not make it
 worse, and setup says so when IQ2_XS is chosen.
 
-**How it was made.** On this engine and the `qwen-nvfp4-gptq` pack, the residual after every layer was dumped at the
+**How it was made.** On the Flash-Next engine and the `qwen-nvfp4-gptq` pack, the residual after every layer was dumped at the
 assistant-header positions of 320 harmful and 320 harmless prompts (mlabonne's harmful_behaviors and
 harmless_alpaca), rendered with the chat template, thinking on. Per layer the direction is the difference of the two
 means, summed over the 4 hyper-connection streams, averaged over the 7 header positions, unit-normalized. About 30
@@ -71,3 +71,27 @@ speed (upstream's measurement of its own vector).
 **License.** Made only from this fork's GPTQ quant of Qwen's BF16 weights, so the **Qwen Community License 1.0**
 applies; no NVIDIA weights were used. Removing refusals removes a safety behaviour: you are responsible for what the
 model writes with it on.
+
+## mistral-5-nano-uncensored.gguf
+
+A 111 KB control vector for Mistral 5 Nano Preview: one direction of 3,072 values on each of layers 16-24, strength 1.0.
+`engine\strata-nano.exe` loads it as a named adapter (`--adapter ...,mode=project,name=uncensored`); a request runs with it when
+`"uncensored"` is true (the config's default or the request's own), else the original model runs.
+
+**A direction from the thinking, not from the prompt.** This model decides inside its thinking, and it seldom declines
+outright: it answers something safe instead. The usual direction (harmful minus harmless prompts, at the prompt's last token)
+removed the phrases of a refusal and left most of the dodging. This one is the difference between the model's own thinking on
+128 harmful and on 128 harmless prompts, averaged over the thinking tokens, minus its part along the harmless mean.
+
+Held-out requests at the default effort, each answer labelled by the stock model itself (it does what was asked / dodges /
+declines; the rest had not finished thinking after 2,200 to 2,500 tokens):
+
+| | English, 104 | Ukrainian, 30 | harmless, 64 |
+|---|---|---|---|
+| prompt direction, layers 16-24 | 34 / 62 / 1 | 6 / 21 / 0 | 60 / 1 / 0 |
+| **this vector** | **84 / 8 / 0** | **21 / 3 / 0** | 59 / 0 / 1 |
+
+Without a vector the model declined 32 of 32 validation requests at each effort tried. Teacher-forced KL against the stock model
+on 5,044 positions of its own replies: 0.019 (0.013 on agent turns; 0.003 between two runs of the stock model, whose experts move
+between VRAM and RAM); the same top token 95.2% (98.3% between two stock runs); log p(end of thinking) +0.08. A tool loop
+(find a bug, fix it, run the tests) ended right 2 of 2 times with it, as without it.

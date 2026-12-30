@@ -131,6 +131,27 @@ the memory classes are real but the bandwidth is the 5090's: real cards of that 
 - **Not enough:** below 8 GB of VRAM with 32 GB of RAM, below 6 GB of VRAM, below 32 GB of RAM or older than an RTX 20,
   `prepare-model.cmd qwen4` says why and stops.
 
+## Mistral 5 Nano 95B Preview
+
+`prepare-model.cmd nano` downloads [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) (59.2 GB, one
+file) and Mistral's `tekken.json` into `models\mistral-5-nano`, each checked against its SHA-256, makes the tokenizer folder and
+writes `config\strata-mistral-5-nano.json` and `...-uncensored.json` for this PC. It runs on `engine\strata-nano.exe`, built from
+[Basalt](https://github.com/jesdga95/basalt)'s Mistral engine (MIT).
+
+- **PC:** a GeForce RTX 50 card with 16 GB of VRAM or more, 64 GB of RAM or more. On anything else `prepare-model.cmd nano` says why
+  and stops before the download.
+- **Speed:** RTX 5090 with 128 GB, 524,288 tokens of context: 355 tok/s in a conversation, 1,845 on structured output, 367 on prose;
+  prompts at 16,073 (16K) and 20,873 (64K) tok/s. With the card limited to 16 GB and the PC to 64 GB, 262,144 tokens of context:
+  180 / 682 / 223 and 12,922 / 17,498.
+- **Uncensored:** `prepare-model.cmd nano-uncensored` (or `start-server.cmd nano-uncensored`) starts it with this fork's refusal mask
+  on by default; the chat page's *Disable censorship* switch or the API's `"uncensored"` changes it per request. What it writes with
+  the mask on is your responsibility.
+- **Thinking** cannot be turned off, only set to `low`, `high` or `max`. A request that asks for none gets an empty thinking block.
+- **Not on this engine:** pausing a reply, saving a conversation to a file, `POST /v1/audit` and `/v1/regraph`; log probabilities with
+  several slots.
+- License: Mistral 5 Ecosystem Open-Weight License (modified MIT; model-as-a-service businesses and companies above 1 billion US
+  dollars of revenue need Mistral's licence).
+
 ## Updating
 
 **`update.cmd`** downloads the newest release of this fork, checks it against the SHA-256 GitHub publishes for it,
@@ -203,7 +224,7 @@ per tool turn (~0.5 s).
 
 | | |
 | --- | --- |
-| `engine\` | `strata.exe` (Flash-Next), `strata-q4lite.exe` (Qwen4-35B-A3B), `strata-vision.exe` (the image encoder), NVIDIA cuBLAS (`cublas64_13.dll`, `cublasLt64_13.dll`), `BUILD.json` |
+| `engine\` | `strata.exe` (Flash-Next), `strata-q4lite.exe` (Qwen4-35B-A3B), `strata-nano.exe` (Mistral 5 Nano), `strata-vision.exe` (the image encoder), NVIDIA cuBLAS (`cublas64_13.dll`, `cublasLt64_13.dll`), `BUILD.json` |
 | `serve\` | the server and its chat page |
 | `app\host\`, `node\` | the new interface (upstream Strata's app page and its host) and the Node.js that runs it |
 | `tools\` | `bundle_model.py` (what `prepare-model.cmd` runs), the updater, and the converters for making a pack yourself (with `third_party\llama.cpp\`, llama.cpp's at its pinned commit) |
