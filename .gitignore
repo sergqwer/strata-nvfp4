@@ -97,3 +97,7 @@ node_modules/
 /build-spark/
 /build-vision-spark/
 /.venv-build/
+
+# strata-nvfp4: the vendored Nano engine builds into its own source tree
+/engines/basalt/bin/
+/build-release-nano/
