@@ -61,7 +61,10 @@ class ChatTemplate:
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
-        self.template = env.from_string(self.source)
+        from serve import nemochonk_dialect, toolformat
+        self.nemochonk = nemochonk_dialect if toolformat.tool_format(self.source) == "nemochonk" else None    # Mistral 5 Nano
+        self.pinned = self.nemochonk.pinned_template(self.source) if self.nemochonk else None    # its own template, extended
+        self.template = env.from_string(self.pinned or self.source)
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -71,9 +74,25 @@ class ChatTemplate:
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+                                                      and not _has_image(m.get("content")) and not m.get("tool_calls")
+                                                      and not (self.nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]
+        if self.nemochonk:
+            return self._render_nemochonk(messages, tools, add_generation_prompt, kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
+
+    def _render_nemochonk(self, messages, tools, add_generation_prompt, kwargs) -> str:
+        """Mistral 5 Nano: the messages, tools and settings as mistral_common writes them (serve/nemochonk_dialect.py)."""
+        nd = self.nemochonk
+        schema = kwargs.get("json_schema")
+        kwargs = nd.template_kwargs({k: v for k, v in kwargs.items() if k != "json_schema"})
+        if self.pinned:
+            messages, tools = nd.prepare_messages(messages), nd.canonical_tools(tools)
+            settings = nd.settings_json(kwargs["reasoning_effort"], schema)
+            if settings is not None:
+                kwargs["model_settings"] = settings
+        text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+        return nd.finish_prompt(text, messages, kwargs, add_generation_prompt)
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -101,6 +120,9 @@ class ChatTemplate:
             replies = [f"strata_caps_result_{i}" for i in range(count)]
             messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
             prompt = render(messages, tools)
+            if self.nemochonk:
+                return all(f'[TOOL_CALLS]strata_caps_call_{i}[ARGS]{{"arg": "strata_caps_arg_{i}"}}' in prompt
+                           and f"[TOOL_RESULTS]strata_caps_result_{i}[/TOOL_RESULTS]" in prompt for i in range(count))
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
@@ -115,7 +137,8 @@ class ChatTemplate:
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
         return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+                                      ("strata_caps_call_0", "strata_caps_description",
+                                       *(("[AVAILABLE_TOOLS]",) if self.nemochonk else ("<tool_call>", "<function=")))),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -150,11 +173,15 @@ _EFFORT_QWEN = dict(EFFORT)
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): the Qwen table, or
-    Qwen4-35B-A3B's own (serve/qwen4_dialect.py: off / low / high / xhigh, medium -> high)."""
+    Qwen4-35B-A3B's own (serve/qwen4_dialect.py: off / low / high / xhigh, medium -> high), or Mistral 5 Nano's (serve/nemochonk_dialect.py:
+    low / high / max)."""
     EFFORT.clear()
     if family == "qwen4":
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
+    elif family == "nemochonk":
+        from serve import nemochonk_dialect
+        EFFORT.update(nemochonk_dialect.EFFORT)
     else:
         EFFORT.update(_EFFORT_QWEN)
 
@@ -178,7 +205,8 @@ def budget_effort(tokens) -> dict:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
-    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else EFFORT["high"]}
+    level = "low" if n < 2048 else "medium" if n < 8192 else EFFORT["high"]
+    return {"reasoning_effort": EFFORT[level] if "max" in EFFORT.values() else level}    # (Nano knows no "medium")
 
 
 def _has_image(content) -> bool:
@@ -2585,4 +2613,8 @@ def parser_for_template(source: str | None):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
     here reads keep OutputParser (the same class as before this existed)."""
     from serve import toolformat
-    return JsonOutputParser if toolformat.tool_format(source or "") == "json" else OutputParser
+    kind = toolformat.tool_format(source or "")
+    if kind == "nemochonk":
+        from serve.nemochonk_parser import NemochonkOutputParser
+        return NemochonkOutputParser
+    return JsonOutputParser if kind == "json" else OutputParser

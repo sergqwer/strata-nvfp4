@@ -6,6 +6,7 @@ that says "this model writes XML calls" and the parser the server picks cannot d
     xml   `<tool_call>` around `<function=NAME>` and `<parameter=NAME>` blocks (Qwen3.6, Qwen3.8-Flash-Next: every template Strata ships)
     json  `<tool_call>` around a JSON object `{"name": ..., "arguments": {...}}` (Qwen3, Hermes)
     dsml  DeepSeek-V4's `<｜DSML｜...>` blocks
+    nemochonk  Mistral Tekken v15: `[TOOL_CALLS]NAME[ARGS]{json}` (serve/nemochonk_dialect.py)
     none  the template has no tool section
     other the template documents tools in a form this module does not know
 """
@@ -23,6 +24,8 @@ def tool_format(source: str) -> str:
         return "none"
     if _DSML in source:
         return "dsml"
+    if "[TOOL_CALLS]" in source and "[ARGS]" in source and "[MODEL_SETTINGS]" in source:
+        return "nemochonk"
     has_call = "<tool_call>" in source
     if has_call and _XML_OPEN.search(source) and "<parameter=" in source:
         return "xml"
