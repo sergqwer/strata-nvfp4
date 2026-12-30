@@ -27,6 +27,10 @@ EXTRA = ("src/models/qwen4exp/plan/device_main.cpp", "src/models/qwen4exp/plan/p
 DIRS = ("data/bench/mistral5", "tools/flags", "tools/vision")
 
 
+# what engine/strata-nano.exe reads at start beside its folder: also kept in the repository's own data/ (a clone and the bundle)
+RUNTIME = ("data/profiles/mistral5-72x512.prof", "data/draft-vocab/mistral5-mtp.txt")
+
+
 def sha(p: pathlib.Path) -> str:
     """The SHA-256 of the file with LF line ends: the same for a checkout with core.autocrlf on or off."""
     return hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
@@ -59,6 +63,9 @@ def check() -> int:
                          ("removed", sorted(set(v["files"]) - set(now)))):
         for n in names:
             print(f"  {label:8} {n}")
+    for n in RUNTIME:
+        if not (OUT.parents[1] / n).exists() or sha(OUT.parents[1] / n) != sha(OUT / n):
+            print(f"  stale    {n} (the repository's copy)")
     return 0
 
 
@@ -79,6 +86,9 @@ def main() -> int:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src / n, dst)
         files[n] = sha(dst)
+    for n in RUNTIME:
+        (OUT.parents[1] / n).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(OUT / n, OUT.parents[1] / n)
     text = (src / "CMakeLists.txt").read_text(encoding="utf-8")
     version = text.split("project(basalt VERSION ")[1].split()[0]
     (OUT / "VENDOR.json").write_bytes((json.dumps({

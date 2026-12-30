@@ -15,6 +15,7 @@
 #include "basalt/kernels/sampler_compact.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/resid_dump.hpp"
 #include "models/mistral5/residency.hpp"
 
 #include <cmath>
@@ -65,7 +66,14 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         } else {
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);
             auto it = graphs_.find(key);
-            if (it != graphs_.end()) {
+            if (ResidDump::get().on()) {   // strata-nvfp4: every window direct, its streams copied out after each layer
+                int layers = 0;
+                for (const auto& b : m_.blocks()) layers = std::max(layers, b.b.mixer + 1);
+                ResidDump::get().begin(layers, kStreams, g_.n_embd);
+                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                body(w_, rows, head, keys, true, -1, vhead);
+                ResidDump::get().end(tokens, rows, pos0, stream_);
+            } else if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
@@ -664,9 +672,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const auto& blocks = m_.blocks();
     // The residual after a layer whose adapters steer it: the pending write goes in first.
     const auto steer = [&](size_t bi) {
-        if (!touched(w, At::Stream) || (bi + 1 < blocks.size() && blocks[bi + 1].b.kind == Kind::Mlp)) return;
+        const bool dump = window && ResidDump::get().on();   // strata-nvfp4: STRATA_RESID_DUMP
+        const bool on = touched(w, At::Stream);
+        if ((!on && !dump) || (bi + 1 < blocks.size() && blocks[bi + 1].b.kind == Kind::Mlp)) return;
         step({}, {}, 0);
-        adapt(w, {{At::Stream, w.streams}}, E, w.streams, rows, w.ad_z);
+        if (on) adapt(w, {{At::Stream, w.streams}}, E, w.streams, rows, w.ad_z);
+        if (dump) ResidDump::get().layer(blocks[bi].b.mixer, w.streams, rows, stream_);
     };
     struct Layer {
         int& at;
