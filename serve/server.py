@@ -89,7 +89,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve import qwen4_dialect  # noqa: E402
+from serve import nemochonk_dialect, nemochonk_kind, qwen4_dialect  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
@@ -1158,6 +1158,8 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    EOS_IDS = EOS_IDS                    # this engine's end-of-turn ids (NanoEngine has its own)
+    SOLO_LEG = True                      # a lone request on a --batch engine may run outside the slots (GEN)
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
     _yielded = _RequestOwned()
@@ -1457,12 +1459,16 @@ class StrataEngine:
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
+    def _engine_lines(self, proc):
+        """The engine's stdout lines (NanoEngine translates its own protocol here)."""
+        return proc.stdout
+
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         line = None
-        for line in proc.stdout:
+        for line in self._engine_lines(proc):
             # checked before batch routing: a fatal line is never a slot's own
             if line.startswith(FATAL_PREFIXES):
                 # release_gpu_waits invalidates the verifier, even if the native
@@ -2494,7 +2500,7 @@ class StrataEngine:
                     yield None
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and (self.waiting == 0 or long_req)
-                if alone and (left > 1 or long_req):     # (a long request has no slot to go to, even for 1 token)
+                if alone and self.SOLO_LEG and (left > 1 or long_req):     # (a long request has no slot to go to, even for 1 token)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2556,7 +2562,7 @@ class StrataEngine:
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
-                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in EOS_IDS):
+                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in self.EOS_IDS):
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -2739,7 +2745,7 @@ class StrataEngine:
                 if not cont:
                     return
                 live.update(state="decoding", first_token=time.time(), generated=len(out))
-                gen0 = len(out) - 1                         # the admission's own token: the slot feeds it first
+                gen0 = max(0, len(out) - 1)                 # the admission's own token: the slot feeds it first
                 going_solo = False
                 while True:
                     try:
@@ -2781,7 +2787,7 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
-                                and not (out and out[-1] in EOS_IDS)):
+                                and not (out and out[-1] in self.EOS_IDS)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
@@ -2831,7 +2837,7 @@ class StrataEngine:
                 self._quarantine_control(undrained, born, lines_q, slot if undrained == "BADM" else None, holding)
                 holding, handed = False, True
             bdone_in = False
-            if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and same:
+            if phase == "slot" and slot is not None and out and out[-1] in self.EOS_IDS and same:
                 bd = self._bdone_after_eos(slot, q=sq[slot])    # (#1869) the slot's figures, not the admission's
                 if bd is not None:
                     self._apply_bdone(bd.split())
@@ -4401,6 +4407,15 @@ class EngineVision(Vision):
         return Vision.encode(self, data, keep)
 
 
+class NanoEngine(nemochonk_kind.BasaltLines, StrataEngine):
+    """Mistral 5 Nano's engine, strata-nano.exe (serve/nemochonk_kind.py)."""
+    died = EngineDied
+
+
+class NanoVision(nemochonk_kind.EnginePictures, EngineVision):
+    """... and its picture reader: the engine itself."""
+
+
 def gpu_list(cfg: dict) -> list[int]:
     """The config's "gpu": one card (2), or several for a layer split ([0, 2] or "0,2"), numbered as nvidia-smi
     numbers them; [] when it names none."""
@@ -4631,6 +4646,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
     (strata_control/drafting.py engine_form). `announce=False` builds the arguments without the "[strata] drafting" lines
     and without leaving a note for the next engine start (the retry arguments of mtp_retry_args)."""
+    if nemochonk_kind.is_nemochonk(cfg):                     # strata-nano: its own flags as they are, nothing of Flash-Next's
+        return nemochonk_kind.engine_args(cfg)
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
     # so a setup run or the app rewriting "args" cannot undo them (#3216 #3215 #3270)
@@ -5823,6 +5840,10 @@ class Service:
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
+        if family == "nemochonk":
+            self._force_text = nemochonk_dialect.force_text
+            mine = set(getattr(self.tok, "control_tokens", ()))        # Qwen's tags are plain text to this tokenizer
+            self.literals = {k: v for k, v in self.literals.items() if k in mine}
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -6972,6 +6993,8 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if self.family == "qwen4":   # Qwen4-35B-A3B: its template writes the level as the first system turn, never moved to the end (upstream a0a042d26)
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+        if self.family == "nemochonk":   # Mistral 5 Nano: the level is in [MODEL_SETTINGS], before the turns
+            return self.template.render(messages, tools=tools, **kwargs)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -7081,7 +7104,8 @@ class Service:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and kwargs.get("enable_thinking", True) is False:
+        nano = self.family == "nemochonk"
+        if force and (kwargs.get("enable_thinking", True) is False or nano and not nemochonk_dialect.wants_thinking(kwargs)):
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -7101,7 +7125,7 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
         if images:
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+            pad = self.tok.encode(nemochonk_dialect.IMG if nano else IMAGE_PAD, parse_special=True)[0]
             start = self.tok.encode(VISION_START, parse_special=True)[0]
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
@@ -7121,7 +7145,7 @@ class Service:
             literal = self.tok.encode(IMAGE_PAD, parse_special=False)
             out, k = [], 0
             for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start:
+                if t == pad and (nano or j > 0 and ids[j - 1] == start):      # (Nano: a quoted [IMG] is never this id)
                     # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                     if k == len(encoded):
                         raise ValueError("the prompt and its images do not match")
@@ -7180,6 +7204,8 @@ class Service:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
         if self.family == "qwen4":   # the generation prompt ends inside <think> unless thinking is off (reasoning_effort off too)
             return ids, qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs)), max_new
+        if nano:
+            return ids, nemochonk_dialect.wants_thinking(kwargs), max_new
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -7345,7 +7371,7 @@ class Service:
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
-        qwen4 = self.family == "qwen4"
+        qwen4, nano = self.family == "qwen4", self.family == "nemochonk"
         if thinking and qwen4 and not self.reasoning_budget_configured:
             # thinking fix: Qwen4's thinking has a ceiling by effort (qwen4_dialect.THINK_BUDGET).  Anthropic's budget_tokens
             # (copied into reasoning_budget_tokens by the frontend) and answer_room only lower it; a request's own
@@ -7814,7 +7840,7 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            extra = self.tok.encode(nemochonk_dialect.THINK_END if nano else REASONING_CLOSE, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -7845,7 +7871,9 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = (qwen4_dialect.WRAP_UP if qwen4 else REASONING_WRAP_UP) + (force or "")
+                            text = (qwen4_dialect.WRAP_UP if qwen4 else nemochonk_dialect.WRAP_UP if nano else REASONING_WRAP_UP) + (force or "")
+                        elif nano:
+                            text = force
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -10827,6 +10855,8 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        return NanoEngine(exe, engine_args(cfg, exe), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy)
     fb = cfg.get("split_fallback")
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
@@ -11009,7 +11039,8 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
+                      "nemochonk": nemochonk_dialect.MODEL_NAME}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -11022,6 +11053,8 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # Mistral 5 Nano: one set
+    "nemochonk": {"thinking": nemochonk_dialect.SAMPLING, "instruct": nemochonk_dialect.SAMPLING},
 }
 
 
@@ -11419,7 +11452,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
         return 2
-    if a.config and a.engine == "strata":
+    nano = a.engine == "strata" and nemochonk_kind.is_nemochonk(cfg)     # Mistral 5 Nano on strata-nano.exe
+    if a.config and a.engine == "strata" and not nano:
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
@@ -11529,8 +11563,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
-        cfg = apply_vision_defaults(with_component_engine(cfg))
+        cfg = nemochonk_kind.prepare_config(cfg) if nano else apply_vision_defaults(with_component_engine(cfg))
         vision = None
+        if nano and nemochonk_kind.reads_pictures(cfg):
+            vision = NanoVision(log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None)
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
         env = child_env(cfg, offline=a.offline)
@@ -11657,7 +11693,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         # Qwen4-35B-A3B (upstream qwen4_dialect): its template is told apart by its effort header and Qwen3-coder tool calls
-        svc.set_family("qwen4" if qwen4_dialect.is_qwen4_template(getattr(svc.template, "source", None) or "") else None)
+        svc.set_family("nemochonk" if nano else "qwen4" if qwen4_dialect.is_qwen4_template(getattr(svc.template, "source", None) or "") else None)
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])
@@ -11808,6 +11844,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if recovery is not False and recovery not in ("close", "stop", "recover"):
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"close\", \"stop\" or \"recover\", "
                          f"not {recovery!r}")
+    if nano and recovery == "recover":                     # "recover" re-asks in Qwen's chat form
+        print("[strata] reasoning_loop_recovery \"recover\" is not for this model: \"close\" is used", flush=True)
+        recovery = "close"
     svc.reasoning_loop_recovery = recovery
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
