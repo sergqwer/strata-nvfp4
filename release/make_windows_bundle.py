@@ -93,11 +93,18 @@ for script, build, target, exe in (("build-release.cmd", "build-release", "strat
     if not exe.exists() or dry.returncode != 0 or "no work to do" not in dry.stdout:
         sys.exit("make_windows_bundle: %s is not current after the build:\n%s" % (exe, dry.stdout[-2000:]))
 # the Qwen4 engine (release/build-release.cmd builds it after the Flash-Next one)
-# ... and the Mistral 5 Nano engine after it
-for build, target, exe in (("build-release-q4lite", "strata", ENGINE_Q4), ("build-release-nano", "basalt", ENGINE_NANO)):
+for build, target, exe in (("build-release-q4lite", "strata", ENGINE_Q4),):
     dry = subprocess.run(["ninja", "-C", str(BUILT / build), "-n", target], capture_output=True, text=True)
     if not exe.exists() or dry.returncode != 0 or "no work to do" not in dry.stdout:
         sys.exit("make_windows_bundle: %s is not current after the build:\n%s" % (exe, dry.stdout[-2000:]))
+# ... and the Mistral 5 Nano engine after that one.  Its commit stamp is a target that always runs, so a dry run always has work: a second
+# real run must leave the exe as it is, byte for byte.
+if not ENGINE_NANO.exists():
+    sys.exit("make_windows_bundle: %s was not built" % ENGINE_NANO)
+before = hashlib.sha256(ENGINE_NANO.read_bytes()).hexdigest()
+again = subprocess.run(["ninja", "-C", str(BUILT / "build-release-nano"), "basalt"], capture_output=True, text=True)
+if again.returncode != 0 or hashlib.sha256(ENGINE_NANO.read_bytes()).hexdigest() != before:
+    sys.exit("make_windows_bundle: %s was not current after the build:\n%s" % (ENGINE_NANO, again.stdout[-2000:]))
 
 if OUT.exists():
     shutil.rmtree(OUT)

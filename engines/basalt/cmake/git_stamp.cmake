@@ -1,12 +1,13 @@
 # Writes OUT with the checkout's short commit as BASALT_BENCH_GIT and whether tracked files differ from it as
 # BASALT_BENCH_DIRTY.  The file is only rewritten when the commit
 # changed, so an unchanged build recompiles nothing.
-execute_process(COMMAND git -C ${SRC} rev-parse --short=10 HEAD
+# (strata-nvfp4: the last commit that changed THIS folder, so a commit elsewhere in the fork does not relink the engine)
+execute_process(COMMAND git -C ${SRC} log -1 --abbrev=10 --format=%h -- .
                 OUTPUT_VARIABLE _git OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(NOT _git)
   set(_git unknown)
 endif()
-execute_process(COMMAND git -C ${SRC} status --porcelain --untracked-files=no
+execute_process(COMMAND git -C ${SRC} status --porcelain --untracked-files=no -- .
                 OUTPUT_VARIABLE _dirty OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(_dirty)
   set(_dirty 1)
