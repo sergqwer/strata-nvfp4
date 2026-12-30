@@ -38,6 +38,15 @@ class Lines(unittest.TestCase):
         self.assertEqual(lines("ERR sampling top_p: bad"), ["ERR sampling top_p: bad"])
 
 
+class RequestLine(unittest.TestCase):
+    def test_the_servers_request_line_reads_both_engines(self):
+        nano = ("basalt serve: prompt 1086 tokens = 45 reused + 1041 read in 232 ms (4491.4 tok/s), net read in 230 ms (4529.8 tok/s), "
+                "1960 generated in 4638 ms (422.6 tok/s), drafts accepted 1151 of 2112, 2 checkpoints")
+        for line in (nano, nano.replace("net read in 230 ms (4529.8 tok/s), ", "")):
+            m = S.ENGINE_REQUEST.search(line)
+            self.assertEqual([m[k] for k in ("prompt", "reused", "read", "pp", "gen", "gen_ms", "tg")], ["1086", "45", "232", "4491.4", "1960", "4638", "422.6"])
+
+
 class Config(unittest.TestCase):
     def test_which_configs(self):
         for cfg, want in (({"arch": "nemochonk", "exe": "basalt.exe"}, True), ({"exe": r"D:\x\strata-nano.exe"}, True), ({"exe": "/x/strata-nano"}, True),
