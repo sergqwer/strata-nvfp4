@@ -101,12 +101,27 @@ def _sequence_findall(patterns, text: str) -> list[str]:
 IGNORE_MERGES_PRES = ("qwen4",)
 
 
+# NemoChonk-Nano-95B-A7B's pre-tokenizer: the Tekken v15 `config.pattern` of the model's own tekken.json (and the one Split of the pack's tokenizer.json), copied as written.  It is the o200k
+# shape WITHOUT the contraction arms, with the digit rule `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}` (numbers are cut into groups of three from the right) and a `[\r\n/]*` tail on
+# the punctuation arm.  Checked id for id against mistral_common 1.13 (serve/test_nemochonk_tokenizer.py).  Byte-level BPE, ignore_merges False; ids 0..999 are control tokens.
+NEMOCHONK_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+
 class UnknownPreTokenizer(ValueError):
     """The model names a pre-tokenizer type this file has no splitting rule for."""
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "deepseek3", or
+    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "deepseek3", "nemochonk", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p in ("qwen35", "qwen4"):
@@ -115,6 +130,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen35"
     if p.startswith("deepseek"):
         return "deepseek3"
+    if p == "nemochonk":                 # only the name tools/nemochonk_tokenizer.py writes, not a GGUF's `tekken-*`
+        return "nemochonk"
     return None
 
 
@@ -151,6 +168,9 @@ class Tokenizer:
         if pre_tokenizer_kind(pre) == "deepseek3":
             seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
             self._split = lambda text: _sequence_findall(seq, text)
+        elif pre_tokenizer_kind(pre) == "nemochonk":
+            self._re = regex.compile(NEMOCHONK_PATTERN)
+            self._split = self._re.findall
         else:
             self._re = regex.compile(QWEN35_PATTERN)
             self._split = self._re.findall
