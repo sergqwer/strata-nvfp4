@@ -5,6 +5,7 @@ the bundle's file table, and what engine/strata-nano.exe reads beside its folder
 """
 from __future__ import annotations
 
+import re
 import hashlib
 import json
 import sys
@@ -105,6 +106,19 @@ class Setup(unittest.TestCase):
             self.assertIn(f, setup.FORK_ENGINE_FAMILIES)
             self.assertEqual((d["tag"], d["arch"]), (N.FAMILY, "nemochonk"))
             self.assertTrue(setup.own_path_config({"arch": d["arch"]}))
+
+
+class BundlePackages(unittest.TestCase):
+    def test_the_bundles_model_python_can_make_the_tokenizer(self):
+        """prepare-model.cmd makes the tokenizer folder in .venv-model, which has only requirements-model.txt (it failed without regex, after the download)."""
+        import ast
+        import sys
+        have = {re.split(r"[\\[=<>~ ]", x)[0].lower() for x in (ROOT / "release/windows/requirements-model.txt").read_text(encoding="utf-8").splitlines() if x and x[0] != "#"}
+        for f in ("nemochonk_tokenizer.py", "strata_tokenizer.py"):
+            for node in ast.parse((ROOT / "tools" / f).read_text(encoding="utf-8")).body:          # what the module needs to be imported at all
+                for name in [n.name for n in node.names] if isinstance(node, ast.Import) else [node.module] if isinstance(node, ast.ImportFrom) else []:
+                    top = name.split(".")[0]
+                    self.assertTrue(top in sys.stdlib_module_names or top in have or (ROOT / "tools" / (top + ".py")).is_file(), f"{f} imports {top}")
 
 
 if __name__ == "__main__":
