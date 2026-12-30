@@ -28,6 +28,7 @@ class Lines(unittest.TestCase):
         self.assertEqual(lines("BADM 1 2", "BADM 1 1", "BADM 1 0", "BP 1 7 -0.1", "BT 1 7", "WAIT 1 90", "BDONE 1 5 room 9.0 1 2", "BDONE 1 5 stop 9.0"),
                          ["BADM 1 1", "BADM 1 1", "BADM 1 0", "BT 1 7", "BDONE 1 5 length 9.0 1 2", "BDONE 1 5 stop 9.0"])
         self.assertTrue(lines("BWAIT 2")[0].startswith("ERR BGEN: "))
+        self.assertEqual(lines("BT 0 7 8 9", "BDONE 0 4 stop 9.0"), ["BT 0 7", "BT 0 8", "BT 0 9", "BDONE 0 4 stop 9.0"])      # one line a window
 
     def test_info_and_errors(self):
         self.assertEqual(lines("INFO logit_bias=262144 context=8 engine=0.12.0"), ["INFO logit_bias=1 context=8 engine=0.12.0"])

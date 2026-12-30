@@ -5,6 +5,7 @@ differences; BasaltLines turns them into the lines StrataEngine reads, so the re
     P <id> <lp> [id:lp ...] before `T <id>`      -> `LP <lp> [id:lp ...]` after it
     INFO logit_bias=<vocabulary>                 -> logit_bias=1 (with slots only when they take one: slot_bias=1)
     BADM <slot> 2 (it goes on, no token yet)     -> BADM <slot> 1
+    BT <slot> <id> <id> ... (a window's tokens)  -> one BT line a token
     BWAIT <slot> (no KV room, nothing was read)  -> ERR BGEN: ... (the request waits for a slot again)
     BDONE ... room | error                       -> length
     ERR context_... k=v ...: text                -> ERR text
@@ -96,6 +97,10 @@ def translate(stream, drop_own=lambda: False):
             yield line
             if lp is not None:
                 yield lp
+        elif line.startswith("BT "):
+            f = line.split()
+            for t in f[2:]:
+                yield f"BT {f[1]} {t}\n"
         elif line.startswith(("BP ", "WAIT ", "XSLOT ", "XMAP ")):
             continue
         elif line.startswith("INFO "):

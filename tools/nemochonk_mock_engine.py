@@ -152,15 +152,19 @@ class Mock:
 
     def decode(self, b, toks, made, keys, stop) -> None:
         finish, room = "length", int(self.o.get("--room-after", 0))
-        for t in toks[made:]:
-            time.sleep(self.delay)
+        while made < len(toks):
+            win = toks[made:made + (made % 3 + 1)]       # a verify window's kept drafts come in one BT line, as the engine prints them
+            time.sleep(self.delay * len(win))
             if stop.is_set():
                 finish = "cancel"
                 break
-            p = self.lp(keys, t)
-            say(*([f"BP {b} {p}"] if p else []), f"BT {b} {t}")
-            made += 1
-            if t == EOS:
+            if EOS in win:
+                win = win[:win.index(EOS) + 1]
+            if room:
+                win = win[:max(1, room - made)]
+            say(*(f"BP {b} {p}" for p in (self.lp(keys, t) for t in win) if p), f"BT {b} " + " ".join(map(str, win)))
+            made += len(win)
+            if win[-1] == EOS:
                 finish = "stop"
                 break
             if room and made >= room:
