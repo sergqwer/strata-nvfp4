@@ -9,6 +9,7 @@ differences; BasaltLines turns them into the lines StrataEngine reads, so the re
     BDONE ... room | error                       -> length
     ERR context_... k=v ...: text                -> ERR text
     BP / WAIT / XSLOT / XMAP                     -> dropped
+The "uncensored" switch is Basalt's adapter=uncensored on the request's line where Strata's is cvec=1; without it a request has the plain model.
 serve/server.py makes the classes: NanoEngine(BasaltLines, StrataEngine), NanoVision(EnginePictures, EngineVision)."""
 from __future__ import annotations
 
@@ -62,6 +63,15 @@ def engine_args(cfg: dict) -> list[str]:
     if cfg.get("vision") and "--vision" not in args:
         args.append("--vision")
     return args
+
+
+MASK = "uncensored"               # the adapter's name: --adapter FILE,mode=project,name=uncensored
+
+
+def has_mask(args) -> bool:
+    """The engine loads the refusal-direction vector (an --adapter named "uncensored")."""
+    args = [str(x) for x in args or []]
+    return any(a == "--adapter" and f"name={MASK}" in b.split(",")[1:] for a, b in zip(args, args[1:]))
 
 
 def reads_pictures(cfg: dict) -> bool:
@@ -125,8 +135,13 @@ class BasaltLines:
     died: type = RuntimeError
     YIELDS_MAX = 0                       # no BYIELD: a long prompt read is not interrupted for a short one
     BGEN_REFUSALS_MAX = 300              # a BWAIT is asked again every SLOT_PARK_S until a running request gives its room back
+    PROJECTION_DEFAULT = False           # a loaded refusal vector acts only on a request (or a config) that says so
     _drop_own = False
     _no = "is not supported by the Mistral 5 Nano engine (strata-nano)"
+
+    def __init__(self, exe, args, *a, **kw):
+        super().__init__(exe, args, *a, **kw)
+        self.info["cvec"] = "project" if has_mask(self.spawn[1]) else 0        # as Strata's own INFO cvec=
 
     @property
     def SOLO_LEG(self) -> bool:
@@ -171,6 +186,8 @@ class BasaltLines:
             raise ValueError("logprobs: not with several request slots on this engine; run it with one (no \"parallel\")")
         if "logprobs" in have:           # the engine has no allowed=: its 20 likeliest, filtered by the server
             out["logprobs"] = "20" if self._drop_own else have["logprobs"]
+        if have.get("cvec") == "1" and self.info.get("cvec"):      # (no vector loaded: the switch does nothing, as on Strata's engine)
+            out["adapter"] = MASK
         return "".join(f" {k}={v}" for k, v in out.items())
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:

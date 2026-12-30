@@ -15,7 +15,7 @@ import threading
 import time
 
 VOCAB, EOS, IMG = 262144, 2, 10
-VALUED = {"--script", "--record", "--delay", "--bwait", "--room-after", "--max-context", "--max-running", "--model", "--vram-reserve-mib", "--kv", "--resident-budget-gib"}
+VALUED = {"--script", "--record", "--delay", "--bwait", "--room-after", "--max-context", "--max-running", "--model", "--adapter", "--vram-reserve-mib", "--kv", "--resident-budget-gib"}
 SWITCHES = {"--serve", "--vision"}
 out_lock = threading.Lock()
 
@@ -88,6 +88,8 @@ class Mock:
             return "sampling logprobs: 0 to 20 alternatives"
         if int(first) + len(ids) + 8 > self.ctx:
             return f"context_overflow prompt={len(ids)} max_new={first} context={self.ctx}: request exceeds the context window"
+        if keys.get("adapter") and f"name={keys['adapter']}" not in self.o.get("--adapter", "").split(","):
+            return f"adapter: no adapter has the name '{keys['adapter']}'"
         if geni:
             if "--vision" not in self.o:
                 return "this engine was started without --vision: images are not available"

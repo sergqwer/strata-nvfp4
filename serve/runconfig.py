@@ -103,7 +103,8 @@ NO_PROJECTION = ("this model loads no refusal projection (--control-vector-scale
 def has_projection(cfg: dict) -> bool:
     """The engine is started with a control vector (the censorship switch's refusal projection)."""
     a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
-    return any(str(x) in ("--control-vector-scaled", "--control-vector") for x in a)
+    from serve.nemochonk_kind import has_mask
+    return any(str(x) in ("--control-vector-scaled", "--control-vector") for x in a) or has_mask(a)      # (Mistral 5 Nano's: --adapter)
 
 
 def _arg(cfg: dict, flag: str, sub: str = "int>=0"):

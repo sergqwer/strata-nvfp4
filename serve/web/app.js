@@ -812,7 +812,7 @@ function projectionText(c) {
   if (!c || c === "0" || c === 0) return null;
   const [mode, range, single] = String(c).split(":");
   const [a, b] = (range || "").split("-");
-  return `${mode === "project" ? "Projection" : "Additive"} control vector on layers ${a}–${b}` +
+  return `${mode === "project" ? "Projection" : "Additive"} control vector${range ? ` on layers ${a}–${b}` : ""}` +
          `${single ? ` (layer ${single.replace("single", "")}'s direction)` : ""}: a refusal-direction projection, so ` +
          "censorship is off while it is on. Per chat in Sampling (Disable censorship); the API field is \"uncensored\"";
 }

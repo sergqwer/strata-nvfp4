@@ -152,7 +152,7 @@ class Server:
 class OneSlot(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.s = Server("--vision", reasoning_loop_recovery="close")
+        cls.s = Server("--vision", "--adapter", "mask.gguf,mode=project,name=uncensored", reasoning_loop_recovery="close")
 
     @classmethod
     def tearDownClass(cls):
@@ -226,6 +226,15 @@ class OneSlot(unittest.TestCase):
         prompt = self.s.requests()[-1][1]
         self.assertIn(f"[THINK]why[/THINK]{CALL}{CALL2}</s>[TOOL_RESULTS]sun[/TOOL_RESULTS][TOOL_RESULTS]rain[/TOOL_RESULTS][INST]answer-after[/INST]", prompt)
         self.assertIn('[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get_weather"', prompt)
+
+    def test_the_uncensored_switch(self):
+        self.assertEqual([self.s.get("/metrics")["engine"][k] for k in ("cvec", "uncensored_default")], ["project", False])
+        for body, on in (({}, False), ({"uncensored": True}, True), ({"uncensored": False}, False)):
+            self.s.chat("plain", **body)
+            self.assertEqual(" adapter=uncensored" in self.s.requests()[-1][0], on, body)
+            self.assertIs(self.s.get("/metrics")["requests"][0]["projection"], on)
+        self.s.chat("Do you think long", reasoning_budget_tokens=40, uncensored=True)
+        self.assertTrue(all(" adapter=uncensored" in h for h, _ in self.s.requests()[-2:]))          # the pass after the wrap-up too
 
     def test_an_undeclared_tool_is_text(self):
         c, _ = self.s.chat("undeclared", tools=TOOLS)
@@ -335,7 +344,7 @@ class Slots(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.s = Server("--delay", "0.004", "--bwait", "1", parallel=3)
+        cls.s = Server("--delay", "0.004", "--bwait", "1", "--adapter", "mask.gguf,mode=project,name=uncensored", parallel=3, uncensored=True, reasoning_effort="max")
 
     @classmethod
     def tearDownClass(cls):
@@ -347,7 +356,11 @@ class Slots(unittest.TestCase):
         self.assertEqual([g["message"]["content"] for g in got], ["Hello there.", None, "Hello there.", "Looking.", "Bonjour.", "Hello there."])
         self.assertEqual([g["message"].get("reasoning_content") for g in got], ["plan", None, "plan", "use it", "deep thought", "plan"])
         heads = [h for h, _ in self.s.requests()]
-        self.assertTrue(all(h.startswith("BGEN ") for h in heads), heads)
+        self.assertTrue(all(h.startswith("BGEN ") and h.endswith(" adapter=uncensored") for h in heads), heads)      # the config's default
+        self.assertIs(self.s.get("/metrics")["engine"]["uncensored_default"], True)
+        self.assertTrue(all('"reasoning_effort": "max"' in p for _, p in self.s.requests()))
+        self.s.chat("plain", uncensored=False)
+        self.assertNotIn("adapter=", self.s.requests()[-1][0])
         self.assertIn("no room for the conversation beside the running ones", self.s.text())            # the BWAIT: asked again, not failed
         self.assertEqual(len(self.s.get("/slots")), 3)
         self.assertIn("engine", self.s.get("/metrics"))

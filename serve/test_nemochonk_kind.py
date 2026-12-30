@@ -59,7 +59,9 @@ class Config(unittest.TestCase):
 
 class Keys(unittest.TestCase):
     def keys(self, **sampling):
-        return S.NanoEngine.sampling_keys(S.NanoEngine.__new__(S.NanoEngine), sampling)
+        eng = S.NanoEngine.__new__(S.NanoEngine)
+        eng.info = {}
+        return eng.sampling_keys(sampling)
 
     def test_only_the_engines_own(self):
         self.assertEqual(self.keys(temperature=1.0, min_p=0.005, strata_checkpoint=False, strata_prefix={"tokens": 5}, strata_img_keys=["ab"], experimental_speed_projection=True),
@@ -70,6 +72,34 @@ class Keys(unittest.TestCase):
     def test_a_continued_reply_is_marked(self):
         self.assertEqual(S.NanoEngine.pen_from_key(None, 10, 14), " reply=10")
         self.assertEqual(S.NanoEngine.pen_from_key(None, 10, 10), "")
+
+
+class Uncensored(unittest.TestCase):
+    """The refusal vector: adapter=uncensored for the requests that ask for it, by themselves or by the config's default."""
+    ARGS = ["--model", "m", "--adapter", "data/x y.gguf,mode=project,name=uncensored"]
+
+    def sent(self, request, config=None, args=None):
+        """The keys the engine gets for `request` when the run config says `config` (None: nothing)."""
+        eng = S.NanoEngine("strata-nano", self.ARGS if args is None else args, lazy=True)
+        cfg = {} if config is None else {"uncensored": config}
+        return eng.sampling_keys({**S.sampling_defaults_from_config(cfg), **S.uncensored_alias(request)}), eng
+
+    def test_the_default_and_the_request(self):
+        for config, request, on in ((True, {}, True), (False, {}, False), (None, {}, False), (True, {"uncensored": False}, False), (False, {"uncensored": True}, True),
+                                    (None, {"uncensored": True}, True)):
+            keys, eng = self.sent(request, config)
+            self.assertEqual(keys, " adapter=uncensored" if on else "", (config, request))
+            self.assertEqual(eng.info["cvec"], "project")
+
+    def test_no_vector_loaded(self):
+        for args in (["--model", "m"], ["--adapter", "a.gguf,mode=project,name=other"], ["--adapter", "name=uncensored"]):
+            keys, eng = self.sent({"uncensored": True}, True, args)
+            self.assertEqual((keys, eng.info["cvec"]), ("", 0), args)           # as on Strata's engine without one: answered, nothing switched
+
+    def test_the_settings_page_knows_it(self):
+        from serve import runconfig
+        self.assertTrue(runconfig.has_projection({"args": self.ARGS}))
+        self.assertFalse(runconfig.has_projection({"args": ["--model", "m"]}))
 
 
 class Parser(unittest.TestCase):

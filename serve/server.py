@@ -1158,6 +1158,7 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    PROJECTION_DEFAULT = True            # a loaded control vector is on for a request that does not say
     SOLO_LEG = True                      # a lone request on a --batch engine may run outside the slots (GEN)
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
@@ -6881,9 +6882,9 @@ class Service:
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
         # this fork: the projection switch's default for requests that leave it out (the config's "uncensored" /
-        # sampling block, then the Chat settings shared with apps); a loaded vector is on when nothing says
+        # sampling block, then the Chat settings shared with apps); a loaded vector is on when nothing says (NanoEngine's: off)
         on = {**self.sampling_defaults, **self.shared}.get("experimental_speed_projection")
-        engine["uncensored_default"] = True if on is None else bool(on)
+        engine["uncensored_default"] = getattr(self.engine, "PROJECTION_DEFAULT", True) if on is None else bool(on)
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
@@ -7956,7 +7957,7 @@ class Service:
                                 self._chat_done(st, seen, last, n, finish)
                             self.history.append({
                                 "id": request_id,
-                                "projection": (sampling or {}).get("experimental_speed_projection") is not False
+                                "projection": (sampling or {}).get("experimental_speed_projection", getattr(self.engine, "PROJECTION_DEFAULT", True)) is not False
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
@@ -10640,7 +10641,8 @@ def clean_shared_defaults(d) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high"):
+            from serve.frontend import EFFORT
+            if value not in ("none", "low", "medium", "high") and not (value == "max" and EFFORT.get("max") == "max"):   # (max: Nano's own level)
                 raise ValueError("reasoning_effort: none, low, medium or high")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
