@@ -703,6 +703,17 @@ QWEN4_GEODE_FAMILIES = {
                                    "about": "Geode's refusal mask on by default (the API's \"uncensored\" switches it per request)",
                                    "tag": "qwen4-geode-q4i", "arch": "qwen4exp-geode", "uncensored": True},
 }
+# strata-nvfp4 0.2.15-nvfp4.14: Mistral 5 Nano (strata_control/mistral5_nano.py: the pinned files, the vendored Basalt engine, the flags
+# for this PC).  Installed by install_mistral5_nano; the uncensored choice is the same files with this fork's refusal mask on by default.
+MISTRAL5_NANO_FAMILIES = {
+    "mistral-5-nano": {"title": "Mistral 5 Nano 95B Preview", "by": "Mistral; MXFP4 pack by jesdga (Basalt)",
+                       "about": "95B MoE, 7B active, text + pictures; RTX 50 with 16 GB of VRAM and 64 GB of RAM; censored by default",
+                       "tag": "mistral-5-nano", "arch": "nemochonk", "uncensored": False},
+    "mistral-5-nano-uncensored": {"title": "Mistral 5 Nano 95B Preview, uncensored", "by": "the same files",
+                                  "about": "this fork's refusal mask on by default (the API's \"uncensored\" switches it per request)",
+                                  "tag": "mistral-5-nano", "arch": "nemochonk", "uncensored": True},
+}
+FORK_ENGINE_FAMILIES = {**QWEN4_GEODE_FAMILIES, **MISTRAL5_NANO_FAMILIES}      # this fork's models with an engine exe of their own
 
 # Every model file Strata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
@@ -7228,7 +7239,7 @@ def previous_config(elsewhere_first: list, settings: dict):
 
 def own_path_config(cfg: dict) -> bool:
     """A config for a family with its own engine path (Qwen3.6): its --mtp is a draft count, not a draft layer."""
-    return cfg.get("arch") in {d["arch"] for d in (*OWN_PATH_FAMILIES.values(), *QWEN4_GEODE_FAMILIES.values())}
+    return cfg.get("arch") in {d["arch"] for d in (*OWN_PATH_FAMILIES.values(), *FORK_ENGINE_FAMILIES.values())}
 
 
 def choices_from_config(cfg_path: Path) -> dict:
@@ -10088,6 +10099,87 @@ def install_qwen4_geode(a, family, gpu, hip, cuda_tk, multi, port, ram, adopted)
                  keep={"host": a.host, "api_key": a.api_key, "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})
 
 
+def install_mistral5_nano(a, family, gpu, hip, cuda_tk, multi, port, ram, adopted):
+    """strata-nvfp4 0.2.15-nvfp4.14: Mistral 5 Nano - the Basalt pack and Mistral's tekken.json (pinned revisions, size and SHA-256), the
+    tokenizer folder made from it, engine/strata-nano.exe of this fork's ready-made engine and the flags for this PC
+    (strata_control/mistral5_nano.py plan).  Nothing to choose but the model."""
+    from strata_control import mistral5_nano as N
+    fam = MISTRAL5_NANO_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    say(f"  License: {N.LICENSE}")
+    if hip or a.backend == "sycl":
+        fail(f"{fam['title']} runs on NVIDIA GeForce RTX 50 cards only", "choose another model")
+    if multi:
+        warn(f"{fam['title']} runs on one GPU here: using GPU {gpu.get('index', 0)} ({gpu_name(gpu)}) only")
+    try:
+        hw = N.detect(int(gpu.get("index", 0) or 0))
+        plan = N.plan(hw)
+    except N.Unsupported as e:
+        fail(f"{fam['title']} cannot run on this PC: {e}", "choose another model, or run it on a PC that has that")
+    ok("this PC: " + N.describe(hw, plan))
+    for n in plan.notes:
+        say("  note: " + n)
+    unc = uncensored_choice(a)
+    uncensored = fam["uncensored"] if unc is None else unc == "on"
+    ok("censorship: " + ("off by default (this fork's refusal mask on)" if uncensored else "on by default")
+       + " - the mask is loaded either way; the web app's Disable censorship switch and the API's \"uncensored\" change it per request")
+    folder = Path(a.models_dir) / N.FAMILY
+    left = sum(size for (_r, _v, name), (size, _sha) in N.FILES.items() if not (folder / name).is_file()) / 1e9
+    if left and free_gb(folder) < left + 1:
+        fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free",
+             "use --models-dir on a bigger drive")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(),
+                "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Strata engine")
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, None, cuda_tk, "none")
+    exe = eng / Path(N.ENGINE).name
+    if not exe.is_file():
+        fail(f"this engine ({meta.get('version')}) has no Mistral 5 Nano build ({exe.name}): it comes with this fork's ready-made "
+             "engine from 0.2.15-nvfp4.14", "run setup again without --build (or use the Windows bundle from the releases page)")
+    # the engine reads data/profiles and data/draft-vocab from the folder above its own
+    for rel in ("data/profiles/mistral5-72x512.prof", "data/draft-vocab/mistral5-mtp.txt"):
+        dst = eng.parent / rel
+        if not dst.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / rel, dst)
+    ok(f"engine: {exe}")
+
+    step(5, f"downloading {fam['title']}")
+    for (repo, rev, name), (size, sha) in N.FILES.items():
+        dst = folder / name
+        download(f"{hf_endpoint()}/{repo}/resolve/{rev}/{name}", dst, unpinned_ok=False)
+        verify_sha256(dst, size, sha)
+    tok = N.make_tokenizer(folder)
+    ok(f"model files: {folder}; tokenizer: {tok}")
+
+    step(6, "writing the start script")
+    cfg = N.run_config(plan, uncensored=uncensored, model_dir=str(folder).replace("\\", "/"), mask=str(ROOT / N.MASK).replace("\\", "/"))
+    cfg.update({"exe": str(exe), "cwd": str(ROOT), "log": str(home() / f"strata-{fam['tag']}.log"), "lib_dirs": lib_dirs, "port": port})
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{fam['tag']}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(fam["tag"], cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port, a.gpu, yes=a.yes, layer_split=None,
+                 keep={"host": a.host, "api_key": a.api_key, "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})
+
+
 def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     """Steps 2-7 for a family with its own engine path (OWN_PATH_FAMILIES: Qwen3.6-35B-A3B): the size, the context, the
     engine, the GGUF (pinned revision, size and SHA-256), the tokenizer from the GGUF, the config and the start
@@ -10716,7 +10808,7 @@ def main() -> int:
                                               and (not _peek("--family") or retired.is_name(_peek("--family")))):
         say("  " + retired.NOT_OFFERED)                # DeepSeek: no longer offered (strata_control/retired.py)
         return 2
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **QWEN4_GEODE_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **FORK_ENGINE_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
                 and not any(model_alias(_peek("--model")) in f["models"] for f in OWN_PATH_FAMILIES.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
@@ -10961,7 +11053,7 @@ def main() -> int:
         else:
             a.gpu = order[0]
     say("Strata - " + (OWN_PATH_FAMILIES[a.family]["title"] if a.family in OWN_PATH_FAMILIES else
-                       QWEN4_GEODE_FAMILIES[a.family]["title"] if a.family in QWEN4_GEODE_FAMILIES else "Qwen3.8-Flash-Next")
+                       FORK_ENGINE_FAMILIES[a.family]["title"] if a.family in FORK_ENGINE_FAMILIES else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
     if a.update or not (a.setup or a.model or a.family or a.check or a.no_start or a.calibrate or a.rollback_engine):
@@ -11302,7 +11394,7 @@ def main() -> int:
         except (OSError, ValueError, KeyError, TypeError):
             inst = None
         # the NVFP4 default where the PC meets its requirements; a --model (a GGUF size) keeps the GGUF default
-        rec_fam = inst if inst in nv + fams + list(OWN_PATH_FAMILIES) + list(QWEN4_GEODE_FAMILIES) else STRIX_HALO_FAMILY if strix else NVFP4_DEFAULT \
+        rec_fam = inst if inst in nv + fams + list(OWN_PATH_FAMILIES) + list(FORK_ENGINE_FAMILIES) else STRIX_HALO_FAMILY if strix else NVFP4_DEFAULT \
             if NVFP4_DEFAULT in nv and not a.model and nvfp4_short(gpu, ram, NVFP4_DEFAULT) is None else \
             tier[0] if tier and tier[0] in fams else fams[0]   # upstream 0.2.0: the RAM + VRAM tier
         fams = nv + fams
@@ -11316,11 +11408,11 @@ def main() -> int:
         for f, why in nv_why.items():
             if why:
                 say(f"     ({NVFP4_FAMILIES[f]['title']}: not offered, {why})")
-        rest = [*(f for f in QWEN4_GEODE_FAMILIES if not hip),
+        rest = [*(f for f in FORK_ENGINE_FAMILIES if not hip),
                 *(f for f in OWN_PATH_FAMILIES if not OWN_PATH_FAMILIES[f].get("feed")),
                 *(f for f in OWN_PATH_FAMILIES if OWN_PATH_FAMILIES[f].get("feed")), *feed_late]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES, **QWEN4_GEODE_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **FORK_ENGINE_FAMILIES}[f]
             say(f"  {j}) {d['title']:20s} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
@@ -11334,6 +11426,10 @@ def main() -> int:
         if a.dry_run:
             fail("--dry-run shows the plan of this fork's NVFP4 models only", "--family " + ", ".join(NVFP4_FAMILIES))
         return install_qwen4_geode(a, family, gpu, hip, cuda_tk, multi, port, ram, adopted)
+    if family in MISTRAL5_NANO_FAMILIES:               # strata-nvfp4: Mistral 5 Nano, its own steps 2-7
+        if a.dry_run:
+            fail("--dry-run shows the plan of this fork's NVFP4 models only", "--family " + ", ".join(NVFP4_FAMILIES))
+        return install_mistral5_nano(a, family, gpu, hip, cuda_tk, multi, port, ram, adopted)
     if family in OWN_PATH_FAMILIES:                    # Qwen3.6: its own engine path, its own steps 2-7
         if a.dry_run:
             fail("--dry-run shows the plan of this fork's NVFP4 models only",

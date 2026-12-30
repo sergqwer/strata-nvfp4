@@ -3,12 +3,13 @@ setlocal
 rem The OpenAI / Anthropic-compatible server and a chat page on http://127.0.0.1:8080, and the new interface on
 rem http://127.0.0.1:8791 (node\node.exe runs it beside the server, attached to it; STRATA_APP_UI=0 leaves it out).
 rem strata-nvfp4 0.2.15-nvfp4.8: which model - the one prepare-model.cmd prepared last, or the one named here:
-rem   start-server.cmd flash-next | venus | qwen4 | qwen4-uncensored   (--pick asks; tools\bundle_start.py)
+rem   start-server.cmd flash-next | venus | qwen4 | qwen4-uncensored | nano | nano-uncensored   (--pick asks; tools\bundle_start.py)
 rem Paths and engine flags: config\strata-*.json. Other arguments go to serve.server (e.g. --port 9000).
 cd /d "%~dp0"
 if exist models\qwen-nvfp4-gptq\pack\experts.bin.sha256 goto :serve
 if exist models\venus-nvfp4-gptq\pack\experts.bin.sha256 goto :serve
 if exist models\qwen4-geode-q4i\pack\experts.bin.sha256 goto :serve
+if exist models\mistral-5-nano\Mistral-5-Nano-Preview-MXFP4.basalt.sha256 goto :serve
 if exist models\pack\experts.bin if exist config\strata-nvfp4.json goto :orca
 echo The model is not prepared yet: run prepare-model.cmd first.
 exit /b 1

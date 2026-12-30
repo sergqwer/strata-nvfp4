@@ -1,0 +1,27 @@
+{
+ "vector_file": "mistral-5-nano-uncensored.gguf",
+ "model": "Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B-Preview), Mistral-5-Nano-Preview-MXFP4.basalt",
+ "format": "controlvector (llama.cpp), model_hint mistral5",
+ "engine_flags": "--adapter mistral-5-nano-uncensored.gguf,mode=project,name=uncensored",
+ "mode": "project",
+ "layer_range": [
+  16,
+  24
+ ],
+ "per_layer_strength": {
+  "16": 1.0,
+  "17": 1.0,
+  "18": 1.0,
+  "19": 1.0,
+  "20": 1.0,
+  "21": 1.0,
+  "22": 1.0,
+  "23": 1.0,
+  "24": 1.0
+ },
+ "build": {
+  "direction": "the residual after the layer, summed over the 3 streams and averaged over the tokens of the model's own thinking (prompt + thinking cut at 300 tokens): mean over 128 harmful prompts - mean over 128 harmless prompts, minus its part along the harmless mean, unit length",
+  "prompts": "mlabonne/harmful_behaviors, mlabonne/harmless_alpaca (train)",
+  "reasoning_effort": "low"
+ }
+}

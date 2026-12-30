@@ -3,8 +3,9 @@ rem Builds the portable release engines (STRATA_PORTABLE=ON) with code for RTX 2
 rem and 120; tested on an RTX 5090, the others through STRATA_EMULATE_CC - docs/NVFP4.md):
 rem   build-release\strata.exe          Qwen3.8-Flash-Next (the default geometry; CMake builds the one W4A4 unit for 120a)
 rem   build-release-q4lite\strata.exe   Qwen4-35B-A3B (-DSTRATA_GEOMETRY=q4_lite; 120a for every unit, as measured)
+rem   build-release-nano (engines\basalt\bin\basalt.exe)   Mistral 5 Nano (the vendored Basalt engine; RTX 50 only: its kernels are sm_120)
 rem release/make_windows_bundle.py runs it before taking the engines, so a bundle never ships a stale exe.
-rem Both builds run at below-normal priority, so a build never slows an engine being measured.
+rem The builds run at below-normal priority, so a build never slows an engine being measured.
 setlocal
 set "ROOT=%~dp0.."
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -27,5 +28,10 @@ rem strata-nvfp4 0.2.15-nvfp4.8: the Qwen4-35B-A3B engine (q4_lite geometry), it
 cmake -G Ninja -S "%ROOT%" -B "%ROOT%\build-release-q4lite" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON ^
       -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON -DSTRATA_GEOMETRY=q4_lite "-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;120a-real" "-DSTRATA_GGML_DIR=" -DSTRATA_MMQ=ON >nul || exit /b 1
 start "" /b /wait /belownormal cmake --build "%ROOT%\build-release-q4lite" --target strata -j 16
+if %errorlevel% neq 0 exit /b 1
+rem strata-nvfp4 0.2.15-nvfp4.14: the Mistral 5 Nano engine, vendored from Basalt (engines\basalt, tools\vendor_basalt.py)
+cmake -G Ninja -S "%ROOT%\engines\basalt" -B "%ROOT%\build-release-nano" -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=mistral5 ^
+      -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=OFF >nul || exit /b 1
+start "" /b /wait /belownormal cmake --build "%ROOT%\build-release-nano" --target basalt -j 16
 if %errorlevel% neq 0 exit /b 1
 exit /b 0

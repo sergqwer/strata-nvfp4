@@ -1,0 +1,23 @@
+{
+ "family": "mistral-5-nano",
+ "title": "Mistral 5 Nano 95B Preview, MXFP4",
+ "note": "tools/bundle_model.py --write-nano from strata_control/mistral5_nano.py: do not edit by hand",
+ "files": [
+  {
+   "repo": "jesdga/Mistral-5-Nano-Basalt",
+   "revision": "3a5683425369909fd2b9cb48fb8793567c6e156b",
+   "path": "Mistral-5-Nano-Preview-MXFP4.basalt",
+   "size": 59214119810,
+   "sha256": "a4112e8130f4ac34979a4e3b41ef93327786e5cb85a8ccc64d8a25a653fcc200",
+   "dir": "models/mistral-5-nano"
+  },
+  {
+   "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+   "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+   "path": "tekken.json",
+   "size": 33528416,
+   "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+   "dir": "models/mistral-5-nano"
+  }
+ ]
+}

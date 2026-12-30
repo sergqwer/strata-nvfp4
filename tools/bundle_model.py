@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TABLE = ROOT / "model-files.json"
 TABLE_VENUS = ROOT / "model-files-venus.json"          # strata-nvfp4 0.2.15-nvfp4.10: Agent-Venus-125BA6B NVFP4 GPTQ
 TABLE_QWEN4 = ROOT / "model-files-qwen4.json"          # strata-nvfp4 0.2.15-nvfp4.8: Qwen4-35B-A3B Geode q4i
+TABLE_NANO = ROOT / "model-files-nano.json"            # strata-nvfp4 0.2.15-nvfp4.14: Mistral 5 Nano
 FAMILY = "qwen-nvfp4-gptq"
 MODEL_DIR = "models/qwen-nvfp4-gptq"
 CONFIG = "config/strata-qwen-nvfp4-gptq.json"
@@ -174,7 +175,7 @@ def link_same(root: Path, rows: list) -> None:
 
 def prepare(root: Path = ROOT, table: Path = TABLE, download=None, check_only: bool = False) -> int:
     """Download every file of one table (model-files.json: Flash-Next, model-files-venus.json: Agent-Venus,
-    model-files-qwen4.json: Qwen4) into root."""
+    model-files-qwen4.json: Qwen4, model-files-nano.json: Mistral 5 Nano) into root."""
     t = load(table)
     if not check_only:
         link_same(root, t["files"])
@@ -244,6 +245,18 @@ def write_table_qwen4(out: Path) -> None:
     print(f"wrote {out}: {len(rows)} files, {sum(x['size'] for x in rows) / 1e9:.1f} GB")
 
 
+def write_table_nano(out: Path) -> None:
+    """The maintainer: model-files-nano.json from strata_control/mistral5_nano.py (FILES)."""
+    sys.path.insert(0, str(ROOT))
+    from strata_control import mistral5_nano as N
+    rows = [{"repo": repo, "revision": rev, "path": path, "size": size, "sha256": sha, "dir": N.MODEL_DIR}
+            for (repo, rev, path), (size, sha) in N.FILES.items()]
+    table = {"family": N.FAMILY, "title": N.TITLE,
+             "note": "tools/bundle_model.py --write-nano from strata_control/mistral5_nano.py: do not edit by hand", "files": rows}
+    out.write_bytes((json.dumps(table, indent=1) + "\n").encode("utf-8"))
+    print(f"wrote {out}: {len(rows)} files, {sum(x['size'] for x in rows) / 1e9:.1f} GB")
+
+
 # ---------------------------------------------------------------- strata-nvfp4 0.2.15-nvfp4.8: which model
 MODELS = {   # the menu: key -> (title, what it needs)
     "flash-next": ("Qwen3.8-Flash-Next 125B, NVFP4 GPTQ (text + pictures)",
@@ -254,10 +267,15 @@ MODELS = {   # the menu: key -> (title, what it needs)
               "44 GB download; RTX 20-50 with 6 GB of VRAM or more, 32 GB of RAM or more"),
     "qwen4-uncensored": ("Qwen4-35B-A3B, Geode q4i, uncensored (Geode's refusal mask on by default)",
                          "the same files as Qwen4-35B-A3B Geode q4i"),
+    "nano": ("Mistral 5 Nano 95B Preview, MXFP4 (text + pictures)",
+             "59 GB download; an RTX 50 card with 16 GB of VRAM or more, 64 GB of RAM or more"),
+    "nano-uncensored": ("Mistral 5 Nano 95B Preview, uncensored (this fork's refusal mask on by default)",
+                        "the same files as Mistral 5 Nano"),
 }
 ALIASES = {"flashnext": "flash-next", "qwen-nvfp4-gptq": "flash-next", "fn": "flash-next", "qwen4-geode-q4i": "qwen4",
            "agent-venus": "venus", "venus-nvfp4-gptq": "venus",
-           "qwen4-geode-q4i-uncensored": "qwen4-uncensored"}
+           "qwen4-geode-q4i-uncensored": "qwen4-uncensored", "mistral-5-nano": "nano", "mistral5": "nano",
+           "mistral-5-nano-uncensored": "nano-uncensored"}
 
 
 def choose(given: str | None, default: str) -> str:
@@ -387,14 +405,44 @@ def prepare_qwen4(root: Path, uncensored: bool, check_only: bool = False, downlo
     return 0
 
 
+def prepare_nano(root: Path, uncensored: bool, check_only: bool = False, download=None) -> int:
+    """Mistral 5 Nano: the pack and tekken.json, the tokenizer folder made from it, both run configs for this PC."""
+    sys.path.insert(0, str(root))
+    from strata_control import mistral5_nano as N
+    try:
+        hw = N.detect()
+        p = N.plan(hw)
+    except N.Unsupported as exc:
+        print(f"{N.TITLE} cannot run on this PC: {exc}.")
+        return 2
+    if not (root / N.ENGINE).is_file():
+        raise SystemExit(f"{N.ENGINE} is missing: this bundle is older than 0.2.15-nvfp4.14 - run update.cmd first")
+    print(f"License: {N.LICENSE}")
+    rc = prepare(root, root / TABLE_NANO.name, download=download, check_only=check_only)
+    if rc or check_only:
+        return rc
+    print(f"Tokenizer: {N.make_tokenizer(root / N.MODEL_DIR).relative_to(root)} (made from tekken.json)")
+    print(N.describe(hw, p))
+    for n in p.notes:
+        print("  note: " + n)
+    (root / "config").mkdir(exist_ok=True)
+    for unc, rel in ((False, N.CONFIG), (True, N.CONFIG_UNCENSORED)):
+        (root / rel).write_text(json.dumps(N.run_config(p, uncensored=unc), indent=1) + "\n", encoding="utf-8")
+    cfg = N.CONFIG_UNCENSORED if uncensored else N.CONFIG
+    (root / "config" / "model.txt").write_text(Path(cfg).name + "\n", encoding="utf-8")
+    print(f"Run config: {cfg} (start-server.cmd starts it; start-server.cmd {'nano' if uncensored else 'nano-uncensored'} starts the other one)")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="say what is there and checked; download nothing")
     ap.add_argument("--write", type=Path, metavar="FILE", help="the maintainer: write the table from setup.py")
     ap.add_argument("--write-venus", type=Path, metavar="FILE", help="the maintainer: model-files-venus.json")
     ap.add_argument("--write-qwen4", type=Path, metavar="FILE", help="the maintainer: model-files-qwen4.json")
-    ap.add_argument("--plan", action="store_true", help="Qwen4: print the flags this PC gets; download nothing")
-    ap.add_argument("model", nargs="?", help="flash-next | venus | qwen4 | qwen4-uncensored (asked when not given)")
+    ap.add_argument("--write-nano", type=Path, metavar="FILE", help="the maintainer: model-files-nano.json")
+    ap.add_argument("--plan", action="store_true", help="Qwen4 (or nano): print the flags this PC gets; download nothing")
+    ap.add_argument("model", nargs="?", help="flash-next | venus | qwen4 | qwen4-uncensored | nano | nano-uncensored (asked when not given)")
     a = ap.parse_args(argv)
     if a.write:
         write_table(a.write)
@@ -405,20 +453,26 @@ def main(argv=None) -> int:
     if a.write_qwen4:
         write_table_qwen4(a.write_qwen4)
         return 0
+    if a.write_nano:
+        write_table_nano(a.write_nano)
+        return 0
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     if a.plan:
         sys.path.insert(0, str(ROOT))
-        from strata_control import qwen4_geode as Q
+        from strata_control import mistral5_nano, qwen4_geode
+        Q = mistral5_nano if (a.model or "").startswith(("nano", "mistral")) else qwen4_geode
         try:
             hw = Q.detect()
             print(Q.describe(hw, Q.plan(hw)))
         except Q.Unsupported as exc:
-            print(f"Qwen4-35B-A3B Geode q4i cannot run on this PC: {exc}.")
+            print(f"{Q.TITLE} cannot run on this PC: {exc}.")
             return 2
         return 0
     key = choose(a.model, recommended()) if not a.check or a.model else "flash-next"
     if key.startswith("qwen4"):
         return prepare_qwen4(ROOT, key == "qwen4-uncensored", check_only=a.check)
+    if key.startswith("nano"):
+        return prepare_nano(ROOT, key == "nano-uncensored", check_only=a.check)
     venus = key == "venus"
     rc = prepare(table=TABLE_VENUS if venus else TABLE, check_only=a.check)
     if rc == 0 and not a.check:

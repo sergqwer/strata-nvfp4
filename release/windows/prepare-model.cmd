@@ -10,6 +10,8 @@ rem   prepare-model.cmd qwen4             Qwen4-35B-A3B with Geode's q4i GPTQ pa
 rem                                       (Maximilian228/Geode-Qwen4-35B-A3B-q4i-Strata), ~44 GB; the run config is made
 rem                                       for this PC's card and RAM (tools\bundle_model.py --plan shows it)
 rem   prepare-model.cmd qwen4-uncensored  the same files, Geode's refusal mask on by default
+rem   prepare-model.cmd nano              Mistral 5 Nano 95B Preview (jesdga/Mistral-5-Nano-Basalt), 59 GB; GeForce RTX 50 only
+rem   prepare-model.cmd nano-uncensored   the same files, this fork's refusal mask on by default
 rem Every file is checked against its SHA-256 at the revision model-files*.json pins; nothing is converted. Needs
 rem Python 3.11+ on PATH. A stopped run resumes: start it again. --check only says what is there. On a card like the
 rem RTX 5090 it also prepares the DFlash2 drafter (fetched from its maker and packed here once); elsewhere the

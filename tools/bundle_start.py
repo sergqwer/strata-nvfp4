@@ -6,6 +6,8 @@
     start-server.cmd qwen4-uncensored      the same model, Geode's refusal mask on by default
     start-server.cmd flash-next            Qwen3.8-Flash-Next (NVFP4 GPTQ)
     start-server.cmd venus                 Agent-Venus-125BA6B (NVFP4 GPTQ)
+    start-server.cmd nano                  Mistral 5 Nano 95B Preview (RTX 50)
+    start-server.cmd nano-uncensored       the same model, this fork's refusal mask on by default
     start-server.cmd --pick                ask, even when one was chosen before
 
 Every other argument goes to serve.server (e.g. --port 9000).  The choice is remembered in config\\model.txt.
@@ -19,6 +21,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+NANO = "models/mistral-5-nano/Mistral-5-Nano-Preview-MXFP4.basalt.sha256"
 CONFIGS = {   # key -> (run config, title, file that says the model is prepared)
     "qwen4": ("strata-qwen4-geode-q4i.json", "Qwen4-35B-A3B Geode q4i", "models/qwen4-geode-q4i/pack/experts.bin.sha256"),
     "qwen4-uncensored": ("strata-qwen4-geode-q4i-uncensored.json", "Qwen4-35B-A3B Geode q4i, uncensored",
@@ -27,9 +30,11 @@ CONFIGS = {   # key -> (run config, title, file that says the model is prepared)
                    "models/qwen-nvfp4-gptq/pack/experts.bin.sha256"),
     "venus": ("strata-venus-nvfp4-gptq.json", "Agent-Venus-125BA6B (NVFP4 GPTQ)",
               "models/venus-nvfp4-gptq/pack/experts.bin.sha256"),
+    "nano": ("strata-mistral-5-nano.json", "Mistral 5 Nano 95B Preview", NANO),
+    "nano-uncensored": ("strata-mistral-5-nano-uncensored.json", "Mistral 5 Nano 95B Preview, uncensored", NANO),
 }
 ALIASES = {"flashnext": "flash-next", "fn": "flash-next", "qwen4-geode-q4i": "qwen4", "agent-venus": "venus",
-           "qwen4-geode-q4i-uncensored": "qwen4-uncensored"}
+           "qwen4-geode-q4i-uncensored": "qwen4-uncensored", "mistral-5-nano": "nano", "mistral-5-nano-uncensored": "nano-uncensored"}
 
 
 def prepared() -> list[str]:
