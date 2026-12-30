@@ -142,6 +142,12 @@ class BasaltLines:
     def _ready_pump(self, proc, out: queue.Queue) -> None:
         super()._ready_pump(SimpleNamespace(stdout=translate(proc.stdout)), out)
 
+    def close(self):
+        """With a conversation cache on disk the engine writes it out at QUIT (GBs): it gets the time Strata's own disk cache gets."""
+        if (_value(self.spawn[1], "--conversation-cache-disk-mib") or "0") != "0":
+            self.quit_s = max(300, getattr(self, "quit_s", 0))
+        super().close()
+
     # the request line
     def sampling_keys(self, sampling: dict) -> str:
         """Strata's keys, those the engine has: values out of its range are brought into it, top_k is not cut at 64 (0: the whole vocabulary)."""
@@ -159,6 +165,8 @@ class BasaltLines:
         if isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0:
             out["seed"] = str(seed)
         self._drop_own = "allowed" in have
+        if "logprobs" in have and self.batch:      # (a slot's come on lines of their own, BP, which the slot reader does not take)
+            raise ValueError("logprobs: not with several request slots on this engine; run it with one (no \"parallel\")")
         if "logprobs" in have:           # the engine has no allowed=: its 20 likeliest, filtered by the server
             out["logprobs"] = "20" if self._drop_own else have["logprobs"]
         return "".join(f" {k}={v}" for k, v in out.items())

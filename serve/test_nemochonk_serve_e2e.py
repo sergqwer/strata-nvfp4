@@ -355,6 +355,8 @@ class Slots(unittest.TestCase):
         self.assertEqual(c["message"]["content"], "Short answer.")
         code, r = self.s.call("POST", "/v1/vram", {"reserve_mib": 3000})
         self.assertEqual(code, 400, r)
+        code, r = self.s.call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "plain"}], "logprobs": True, "max_tokens": 1})
+        self.assertEqual(code, 400, r)
         conn = http.client.HTTPConnection("127.0.0.1", self.s.port, timeout=30)
         conn.request("POST", "/v1/chat/completions", json.dumps({"stream": True, "messages": [{"role": "user", "content": "hang-up"}]}), {"Content-Type": "application/json"})
         conn.getresponse().read(200)
