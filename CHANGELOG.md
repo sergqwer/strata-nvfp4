@@ -6,7 +6,7 @@ changed in it; [docs/NVFP4.md](docs/NVFP4.md) has the measurements behind each o
 
 ## 0.2.15-nvfp4.14
 
-Not released yet.
+Released 2026-12-31: [release page](https://github.com/sergqwer/strata-nvfp4/releases/tag/v0.2.15-nvfp4.14).
 
 - **Mistral 5 Nano 95B Preview**, text and pictures, on GeForce RTX 50 cards: `prepare-model.cmd nano` (setup: *Mistral 5 Nano 95B
   Preview*). RTX 5090: 355 tok/s in a conversation, 1,845 on structured output, a 64K prompt at 20,873 tok/s, 524,288 tokens of

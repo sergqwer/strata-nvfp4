@@ -76,7 +76,9 @@ model writes with it on.
 
 A 111 KB control vector for Mistral 5 Nano Preview: one direction of 3,072 values on each of layers 16-24, strength 1.0.
 `engine\strata-nano.exe` loads it as a named adapter (`--adapter ...,mode=project,name=uncensored`); a request runs with it when
-`"uncensored"` is true (the config's default or the request's own), else the original model runs.
+`"uncensored"` is true (the config's default or the request's own), else the original model runs. It is also on Hugging Face, for Basalt:
+[Maximilian228/Mistral-5-Nano-Uncensored-Mask-Strata](https://huggingface.co/Maximilian228/Mistral-5-Nano-Uncensored-Mask-Strata).
+It is derived from Mistral's model and carries its license, the Mistral 5 Ecosystem Open-Weight License (its text is there).
 
 **A direction from the thinking, not from the prompt.** This model decides inside its thinking, and it seldom declines
 outright: it answers something safe instead. The usual direction (harmful minus harmless prompts, at the prompt's last token)
